@@ -481,6 +481,11 @@ pub(super) fn handle_cancel(
         }
     }
 
+    // A CANCEL of a SIPREC INVITE the SRS is answering (RFC 3261 §9.2).
+    if handle_srs_cancel(&inbound, &message, uac_branch, state) {
+        return;
+    }
+
     // --- Try ProxySession-based CANCEL routing first ---
     // CANCEL shares the same Via branch as the INVITE it cancels.
     // Build the server key for the original INVITE transaction.
@@ -520,6 +525,37 @@ pub(super) fn handle_cancel(
         return;
     }
 
+    // The INVITE's script is still deciding, so it has a server transaction and
+    // no session yet (RFC 3261 §9.2: still a matching INVITE, still 200).
+    match take_scripted_invite(&state.scripted_invites, &invite_server_key, &message) {
+        ScriptedCancel::Taken(pending) => {
+            handle_cancel_while_scripted(inbound, message, invite_server_key, *pending, state);
+            return;
+        }
+        // Being forwarded this instant: the request path abandons it once its
+        // session exists. Answer the CANCEL now.
+        ScriptedCancel::Relaying => {
+            debug!(server_key = %invite_server_key, "CANCEL while the INVITE is being forwarded — answering 200, abandoned once its session exists (RFC 3261 §16.10)");
+            let response = build_response(
+                &message,
+                200,
+                "OK",
+                state.identity.load().server.as_deref(),
+                &[],
+            );
+            send_message_from(
+                response,
+                inbound.transport,
+                inbound.remote_addr,
+                inbound.connection_id,
+                Some(inbound.local_addr),
+                state,
+            );
+            return;
+        }
+        ScriptedCancel::Absent => {}
+    }
+
     // RFC 3261 §9.2: a CANCEL is matched to the INVITE's server transaction,
     // and one that matches is answered 200 whatever became of the INVITE. The
     // session goes with the INVITE's final response; its server transaction
@@ -549,6 +585,13 @@ pub(super) fn handle_cancel(
         return;
     }
 
+    // The INVITE is registered and has no call yet: its server transaction
+    // exists (RFC 3261 §9.2) though siphon has nothing to match the CANCEL to.
+    // Held, and run once the call exists.
+    let Some((inbound, message)) = hold_cancel(inbound, message, state) else {
+        return;
+    };
+
     // No matching session or B2BUA call
     debug!(uac_branch = %uac_branch, "CANCEL for unknown transaction");
     let response = build_response(
@@ -566,6 +609,97 @@ pub(super) fn handle_cancel(
         Some(inbound.local_addr),
         state,
     );
+}
+
+enum ScriptedCancel {
+    Taken(Box<ScriptedInvite>),
+    Relaying,
+    Absent,
+}
+
+/// Under the entry's lock: take an INVITE still with its script, or, when its
+/// decision is already being acted on, record the CANCEL on the entry.
+fn take_scripted_invite(
+    store: &DashMap<TransactionKey, ScriptedInvite>,
+    key: &TransactionKey,
+    cancel: &SipMessage,
+) -> ScriptedCancel {
+    use dashmap::mapref::entry::Entry;
+    match store.entry(key.clone()) {
+        Entry::Occupied(mut occupied) if occupied.get().relaying => {
+            let pending = occupied.get_mut();
+            pending.cancelled = true;
+            if let Some(reasons) = cancel.headers.get_all("Reason") {
+                pending.cancel_reasons = reasons.clone();
+            }
+            ScriptedCancel::Relaying
+        }
+        Entry::Occupied(occupied) => ScriptedCancel::Taken(Box::new(occupied.remove())),
+        Entry::Vacant(_) => ScriptedCancel::Absent,
+    }
+}
+
+/// A CANCEL for an INVITE whose `@proxy.on_request` handlers have not returned:
+/// no branch has been forwarded, and none will be (RFC 3261 §16.10). Answer the
+/// CANCEL 200 and the INVITE 487, run `@proxy.on_cancel` and write the record.
+/// The entry the caller took from `scripted_invites` is what tells
+/// `finish_request` not to forward.
+fn handle_cancel_while_scripted(
+    inbound: InboundMessage,
+    message: SipMessage,
+    invite_server_key: TransactionKey,
+    pending: ScriptedInvite,
+    state: &DispatcherState,
+) {
+    debug!(server_key = %invite_server_key, "CANCEL while the INVITE's script runs — answering 200 and 487, nothing to forward (RFC 3261 §9.2)");
+    let cancel_response = build_response(
+        &message,
+        200,
+        "OK",
+        state.identity.load().server.as_deref(),
+        &[],
+    );
+    send_message_from(
+        cancel_response,
+        inbound.transport,
+        inbound.remote_addr,
+        inbound.connection_id,
+        Some(inbound.local_addr),
+        state,
+    );
+    let response = build_response(
+        &pending.request,
+        487,
+        "Request Terminated",
+        state.identity.load().server.as_deref(),
+        &[],
+    );
+    send_final_through_server_transaction(
+        &invite_server_key,
+        response,
+        pending.transport,
+        pending.source_addr,
+        pending.connection_id,
+        pending.inbound_local_addr,
+        state,
+    );
+    if !state
+        .engine
+        .state()
+        .handlers_for(&HandlerKind::ProxyCancel)
+        .is_empty()
+    {
+        run_proxy_cancel_handlers(
+            pending.request.clone(),
+            pending.transport,
+            pending.source_addr,
+            pending.inbound_local_addr,
+            pending.connection_id,
+            state,
+        );
+    }
+    cdr_finalize_proxy_fail(state, &pending.request, 487);
+    remember_cancelled_invite(&state.cancelled_invites, invite_server_key);
 }
 
 /// Remember that a CANCEL was accepted for `key`, for the 64×T1 window a
@@ -608,9 +742,22 @@ pub(super) fn ack_next_hop_uri(headers: &SipHeaders, start_line: &StartLine) -> 
 /// absorbed by the transaction layer), this ACK has a new Via branch and must
 /// be matched by Call-ID.
 pub(super) fn handle_ack_via_session(
-    _inbound: InboundMessage,
+    inbound: InboundMessage,
     message: SipMessage,
     session_arc: Arc<RwLock<ProxySession>>,
+    state: &DispatcherState,
+) {
+    let from_protected_ue =
+        crate::ipsec::runtime::is_protected_local_port(inbound.local_addr.port());
+    relay_ack_via_session(message, session_arc, from_protected_ue, state);
+}
+
+/// [`handle_ack_via_session`] with the one fact it reads from the inbound
+/// socket given: whether the ACK came over an IPsec-protected Gm port.
+pub(super) fn relay_ack_via_session(
+    message: SipMessage,
+    session_arc: Arc<RwLock<ProxySession>>,
+    from_protected_ue: bool,
     state: &DispatcherState,
 ) {
     // The ACK ends the 2xx's retransmissions (RFC 3261 §13.3.1.4).
@@ -641,6 +788,16 @@ pub(super) fn handle_ack_via_session(
     for client_key in &session.client_keys {
         if let Some(client_branch) = session.get_client_branch(client_key) {
             let mut ack_downstream = message.clone();
+
+            // An ACK over a protected Gm port ends the UE's security agreement
+            // there (RFC 3329 §2.3.1, TS 24.229 §5.2.6): its Security-Verify
+            // and `sec-agree` tags, and the identity it asked for, are for this
+            // proxy alone. The script strips the same from every other request
+            // of the dialog, but never sees this one.
+            if from_protected_ue {
+                crate::ipsec::sec_agree::strip_sec_agree(&mut ack_downstream.headers, |_| false);
+                ack_downstream.headers.remove("P-Preferred-Identity");
+            }
 
             // Consume our own Route entries (loose routing — RFC 3261 §16.4 /
             // §16.12), mirroring the script-side loose_route() that the
@@ -742,10 +899,25 @@ pub(super) fn handle_ack_via_session(
                 }
             };
 
+            // The socket the script made the INVITE leave from (`send_socket=`,
+            // a UDP flow) is the one the ACK leaves from, while it goes to the
+            // same remote target: a UE answers only the address it has been
+            // talking to. An IPsec-protected destination keeps the SA's own
+            // source, which the send resolves from the destination.
+            let pinned_source = client_branch
+                .egress_local_addr
+                .filter(|_| destination == client_branch.destination)
+                .filter(|_| {
+                    crate::script::api::ipsec::outbound_for(destination, out_transport).is_none()
+                });
+
             // Add our Via on top (preserving existing Vias), reflecting the
             // transport we will actually send over.
             let transport_str = format!("{out_transport}");
-            let (via_host, via_port) = state.unpinned_sent_by(out_transport, destination);
+            let (via_host, via_port) = match pinned_source {
+                Some(local) => state.listener_sent_by(out_transport, local),
+                None => state.unpinned_sent_by(out_transport, destination),
+            };
             core::add_via(
                 &mut ack_downstream.headers,
                 &transport_str,
@@ -786,7 +958,7 @@ pub(super) fn handle_ack_via_session(
                 &target,
                 client_branch.transport,
                 ack_connection_id,
-                None,
+                pinned_source,
                 state,
             );
         }

@@ -20,6 +20,7 @@ pub mod diameter;
 pub mod dispatcher;
 pub mod dns;
 pub mod error;
+pub mod fd_limit;
 pub mod file_sink;
 pub mod firewall;
 pub mod gateway;
@@ -56,6 +57,7 @@ pub mod uac;
 pub mod xml_text;
 
 pub use lifecycle::LifecycleParticipant;
+pub use script::script_config;
 pub use server::SiphonServer;
 
 // Re-export the jemalloc allocator crate so the macro can name

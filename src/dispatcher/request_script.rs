@@ -25,6 +25,63 @@ pub(super) struct ScriptedRequest {
     pub(super) script: Arc<crate::script::engine::ScriptState>,
 }
 
+/// The INVITE's `scripted_invites` entry while its decision is acted on. When
+/// dropped, the session (if the action made one) is in the store, so the entry
+/// goes, and a CANCEL that came meanwhile is acted on: branches CANCELled, the
+/// caller answered 487 (RFC 3261 §9.2, §16.10).
+struct RelayingInvite {
+    key: TransactionKey,
+    state: Arc<DispatcherState>,
+}
+
+impl Drop for RelayingInvite {
+    fn drop(&mut self) {
+        let Some((_, entry)) = self.state.scripted_invites.remove(&self.key) else {
+            return;
+        };
+        if !entry.cancelled {
+            return;
+        }
+        match self.state.session_store.get_by_server_key(&self.key) {
+            Some(session) => {
+                abandon_pending_invite(
+                    &self.key,
+                    session,
+                    &entry.cancel_reasons,
+                    487,
+                    "Request Terminated",
+                    &self.state,
+                );
+            }
+            // The script answered the INVITE itself (or dropped it): its own
+            // final response stands, the CANCEL having no effect (§9.2).
+            None => debug!(server_key = %self.key, "cancelled INVITE has no session to abandon"),
+        }
+    }
+}
+
+/// Test hook run between marking the INVITE as relaying and acting on the
+/// decision: the window in which the session does not exist yet.
+#[cfg(test)]
+type RelayWindowHook = (String, Arc<dyn Fn() + Send + Sync>);
+#[cfg(test)]
+pub(super) static RELAY_WINDOW_HOOK: std::sync::Mutex<Option<RelayWindowHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn relay_window_hook(key: &TransactionKey) {
+    let hook = match RELAY_WINDOW_HOOK.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .filter(|(branch, _)| *branch == key.branch)
+            .map(|(_, hook)| Arc::clone(hook)),
+        Err(_) => None,
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// What the handlers left on the request, read once every one has returned.
 pub(super) struct ScriptDecision {
     action: RequestAction,
@@ -59,6 +116,25 @@ impl ScriptDecision {
         }
     }
 
+    /// The handler could not be run for want of room (`script.direct_dispatch`:
+    /// every asyncio driver has its limit of handlers in flight): answer 503,
+    /// as a request the node sheds (RFC 3261 section 21.5.4).
+    fn overloaded() -> Self {
+        Self {
+            action: RequestAction::Reply {
+                code: 503,
+                reason: "Service Unavailable".to_string(),
+                reliable: false,
+            },
+            reply_headers: vec![(
+                crate::script::api::request::ReplyHeaderOp::Replace,
+                "Retry-After".to_string(),
+                OVERLOADED_RETRY_AFTER_SECS.to_string(),
+            )],
+            ..Self::nothing()
+        }
+    }
+
     /// A handler raised: answer 500, whatever it had decided before.
     fn script_error() -> Self {
         Self {
@@ -90,13 +166,18 @@ impl ScriptDecision {
     }
 }
 
+/// The `Retry-After` of a request refused because every asyncio driver was
+/// full, in seconds. Handlers in flight are bounded by the coroutine timeout,
+/// so room comes back within seconds, not minutes.
+const OVERLOADED_RETRY_AFTER_SECS: u64 = 5;
+
 /// Where running the handlers stopped.
 enum HandlerStep {
     /// Every handler that runs has returned.
     Decided(Box<ScriptDecision>),
     /// The async handler before `next` is awaiting on an asyncio driver.
     Suspended {
-        pending: crate::script::async_pool::PendingCoroutine,
+        pending: crate::script::inline_dispatch::PendingHandler,
         py_request: Py<PyRequest>,
         next: usize,
     },
@@ -153,14 +234,30 @@ pub(super) fn run_request_handlers(
             };
             // If the handler is async, the return value is a coroutine.
             if handler.is_async {
-                match crate::script::inline_dispatch::start_coroutine(python, &returned) {
-                    Ok(crate::script::inline_dispatch::CoroutineStart::Finished(_)) => {}
-                    Ok(crate::script::inline_dispatch::CoroutineStart::Suspended(pending)) => {
+                // The request's first pass is new work, which a full pool
+                // refuses; after an await it has been accepted.
+                let admit = if first == 0 {
+                    crate::script::runner::Admit::Bounded
+                } else {
+                    crate::script::runner::Admit::Accepted
+                };
+                match crate::script::inline_dispatch::start_handler_coroutine(
+                    python,
+                    &returned,
+                    &handler.callable,
+                    admit,
+                ) {
+                    Ok(crate::script::inline_dispatch::HandlerStart::Finished(_)) => {}
+                    Ok(crate::script::inline_dispatch::HandlerStart::Suspended(pending)) => {
                         return HandlerStep::Suspended {
                             pending,
                             py_request,
                             next: index + 1,
                         };
+                    }
+                    Ok(crate::script::inline_dispatch::HandlerStart::Refused(refused)) => {
+                        debug!(%refused, "async request handler refused; answering 503");
+                        return HandlerStep::Decided(Box::new(ScriptDecision::overloaded()));
                     }
                     Err(error) => {
                         record_script_error("async Python", &error);
@@ -217,6 +314,42 @@ pub(super) fn finish_request(scripted: ScriptedRequest, decision: ScriptDecision
         script: _,
     } = scripted;
     let state = &state;
+    // A CANCEL that came while the handlers ran took the INVITE's entry, and
+    // answered both itself and the INVITE (487). Nothing is forwarded for an
+    // INVITE the caller has abandoned (RFC 3261 §9.2, §16.10), and a second
+    // final response would break §17.2.1. Otherwise the entry stays, marked,
+    // until the session is in the store: a CANCEL in between is answered 200
+    // and acted on by `RelayingInvite` below, never 481.
+    let _relaying = if method == "INVITE" {
+        match &server_key {
+            Some(key) => {
+                let marked = state
+                    .scripted_invites
+                    .get_mut(key)
+                    .map(|mut entry| entry.relaying = true)
+                    .is_some();
+                if !marked {
+                    debug!(
+                        server_key = %key,
+                        "INVITE cancelled while its handlers ran — not forwarded (RFC 3261 §9.2)"
+                    );
+                    // Dropped here, detached: the callbacks' references go to
+                    // pyo3's deferred pool.
+                    drop((decision, reply_gate, ended_subscription));
+                    return;
+                }
+                #[cfg(test)]
+                relay_window_hook(key);
+                Some(RelayingInvite {
+                    key: key.clone(),
+                    state: Arc::clone(state),
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let ScriptDecision {
         action,
         record_routed,
@@ -605,7 +738,13 @@ fn send_scripted_reply(
             inbound.transport,
         )
         .into_iter()
-        .map(|deferred| Bytes::from(deferred.message.to_bytes()))
+        .map(|deferred| {
+            let frame = Bytes::from(deferred.message.to_bytes());
+            // Retransmitted like any request siphon originates until it is
+            // answered (RFC 3261 §17.1.2.2).
+            track_reply_followup(&deferred.message, &frame, inbound, state);
+            frame
+        })
         .collect();
 
     // Feed response into server transaction so it can cache it for

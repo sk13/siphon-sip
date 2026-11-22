@@ -435,13 +435,15 @@ pub fn b2bua_ack_and_bye_answered_leg(
     }
     leg.dialog.route_set = route_set;
     // The BYE CSeq must exceed the INVITE's; derive it from the 2xx's CSeq.
+    // And that of every PRACK the leg sent since, which left the counter on
+    // the number after it (RFC 3261 §12.2.1.1).
     let invite_cseq = response
         .headers
         .cseq()
         .and_then(|c| c.split_whitespace().next())
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(leg.dialog.local_cseq);
-    leg.dialog.local_cseq = invite_cseq.saturating_add(1);
+    leg.dialog.local_cseq = invite_cseq.saturating_add(1).max(leg.dialog.local_cseq);
 
     let bye = build_b2bua_bye(&leg, state);
     let bye_sent = bye.is_some();
@@ -654,12 +656,36 @@ pub fn build_cancelled_leg_ack(
     via_port: u16,
 ) -> Option<SipMessage> {
     let target_uri = invite_ruri?;
-    Some(build_b2bua_ack_for_non2xx(
+    let ack = build_b2bua_ack_for_non2xx(
         response,
         &leg.branch,
         Some(target_uri),
         leg.transport.transport,
         via_host,
         via_port,
-    ))
+    );
+    Some(match leg.b_leg_invite.as_ref() {
+        Some(invite) => ack_with_invite_routes(ack, invite),
+        None => ack,
+    })
+}
+
+/// `ack` with the Route header fields of `invite`, the INVITE it acknowledges.
+///
+/// RFC 3261 §17.1.1.3: "The ACK MUST contain the same Route header fields as
+/// the request whose response it is acknowledging", so the ACK to a final
+/// non-2xx of an INVITE sent through a pre-loaded route set takes the same
+/// path. A no-op for an INVITE that carried none.
+pub fn ack_with_invite_routes(mut ack: SipMessage, invite: &Mutex<SipMessage>) -> SipMessage {
+    let routes = match invite.lock() {
+        Ok(invite) => invite.headers.get_all("Route").cloned(),
+        Err(_) => {
+            error!("B2BUA: stored INVITE mutex poisoned while reading its Route for an ACK");
+            None
+        }
+    };
+    if let Some(routes) = routes.filter(|routes| !routes.is_empty()) {
+        ack.headers.set_all("Route", routes);
+    }
+    ack
 }

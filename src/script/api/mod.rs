@@ -23,6 +23,7 @@ mod diameter_cx;
 mod diameter_gba;
 mod diameter_kwargs;
 mod diameter_originate;
+mod diameter_rx;
 pub mod diameter_server;
 pub mod flow_kind;
 pub mod gateway;
@@ -32,6 +33,7 @@ pub mod lcr;
 pub mod li;
 pub mod log;
 pub mod metrics;
+mod notify_headers;
 pub mod numbers;
 pub mod presence;
 pub mod proxy_utils;
@@ -57,6 +59,7 @@ pub mod subscribe_state;
 /// silently. Test-only.
 #[cfg(test)]
 mod surface_snapshot;
+pub mod tasks;
 pub mod timer;
 mod uac_flow;
 #[cfg(test)]
@@ -64,6 +67,12 @@ pub(crate) mod uac_flow_lab;
 #[cfg(test)]
 #[path = "uac_flow_over_mtu_tests.rs"]
 mod uac_flow_over_mtu_tests;
+// Public for `benches/flow_over_mtu.rs` only; not part of the API.
+#[doc(hidden)]
+pub mod uac_resolved;
+#[cfg(test)]
+#[path = "uac_resolved_tests.rs"]
+pub(crate) mod uac_resolved_tests;
 
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,6 +94,7 @@ pub const BUILT_IN_NAMESPACE_NAMES: &[&str] = &[
     "numbers",
     "sdp",
     "timer",
+    "tasks",
     "isc",
     "b2bua",
     "rtpengine",
@@ -468,6 +478,8 @@ pub fn set_numbers_singleton(python: Python<'_>) -> Result<()> {
 ///
 /// Always called at startup, with the store built from `script_config:`.
 pub fn set_config_singleton(python: Python<'_>, py_config: config::PyScriptConfig) -> Result<()> {
+    // The same store for Rust readers (`script_config::current`).
+    crate::script::script_config::install(Arc::clone(py_config.store()));
     let config_py: Py<PyAny> = Py::new(python, py_config)
         .map_err(|error| SiphonError::Script(format!("Py::new(config): {error}")))?
         .into_any();
@@ -971,6 +983,14 @@ pub fn install_siphon_module(python: Python<'_>) -> Result<()> {
             .setattr("timer", timer_py.bind(python))
             .map_err(|error| SiphonError::Script(format!("setattr timer: {error}")))?;
     }
+
+    // The tasks namespace (always available, stateless: what it runs is
+    // tracked by the asyncio driver it runs on, not by this object).
+    let tasks_py = Py::new(python, tasks::PyTasksNamespace::new())
+        .map_err(|error| SiphonError::Script(format!("Py::new(tasks): {error}")))?;
+    module
+        .setattr("tasks", tasks_py)
+        .map_err(|error| SiphonError::Script(format!("setattr tasks: {error}")))?;
 
     // Inject ISC singleton (always available — iFC store).
     if let Some(isc_py) = ISC_SINGLETON.get() {

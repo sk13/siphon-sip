@@ -6,10 +6,13 @@
 mod admin_start;
 mod bootstrap;
 pub mod config_reload;
+mod diameter_native;
 mod python_thread;
 pub(crate) mod shutdown_sequence;
 use shutdown_sequence::run_shutdown_sequence;
 mod event_clock;
+mod registrar_backend;
+mod restored_stream_eviction;
 mod sbi_callbacks;
 mod sbi_notif_tls;
 
@@ -30,6 +33,8 @@ use bootstrap::*;
 pub use python_thread::build_runtime;
 #[cfg(test)]
 use python_thread::*;
+use registrar_backend::{init_registrar_backend, register_registrar_backend_readiness};
+use restored_stream_eviction::evict_restored_stream_bindings_at_startup;
 
 use std::sync::Arc;
 
@@ -91,6 +96,9 @@ pub struct SiphonServer {
     extension_tasks: Vec<ExtensionTask>,
     control_adapters: Vec<ControlAdapterHandle>,
     lifecycle_participants: Vec<Arc<dyn crate::lifecycle::LifecycleParticipant>>,
+    diameter_handlers: Vec<crate::diameter::native::NativeHandlers>,
+    /// What `run` did to `RLIMIT_NOFILE`, logged once logging is up.
+    nofile_limit: Option<crate::fd_limit::RaiseOutcome>,
 }
 
 impl SiphonServer {
@@ -109,6 +117,8 @@ impl SiphonServer {
             extension_tasks: Vec::new(),
             control_adapters: Vec::new(),
             lifecycle_participants: Vec::new(),
+            diameter_handlers: Vec::new(),
+            nofile_limit: None,
         }
     }
 
@@ -379,7 +389,11 @@ impl SiphonServer {
     /// Run the siphon server. This blocks until shutdown (SIGINT/SIGTERM).
     /// Creates its own tokio runtime, so callers do not need `#[tokio::main]`.
     #[allow(clippy::disallowed_methods)] // process entry, before anything attaches
-    pub fn run(self) {
+    pub fn run(mut self) {
+        // Raise the fd soft limit to the hard limit before any thread or
+        // descriptor exists. Logged after `init_logging`, which runs later.
+        self.nofile_limit = Some(crate::fd_limit::raise_soft_limit());
+
         // Install rustls crypto provider before any TLS operations
         if tokio_rustls::rustls::crypto::ring::default_provider()
             .install_default()
@@ -456,12 +470,16 @@ impl SiphonServer {
         )
         .shared();
 
+        self.install_diameter_handlers();
         // --- Initialise structured logging ---
         let _log_guards = if self.skip_logging_init {
             Vec::new()
         } else {
             init_logging(&config.log)
         };
+        if let Some(outcome) = &self.nofile_limit {
+            crate::fd_limit::log_outcome(outcome);
+        }
 
         // --- Verify jemalloc is actually the global allocator ---
         // A binary that forgot `siphon::install_allocator!()` runs siphon's Rust
@@ -548,11 +566,14 @@ impl SiphonServer {
             .script
             .async_pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-        crate::script::async_pool::AsyncPool::install(
+        let async_pool = crate::script::async_pool::AsyncPool::install(
             async_pool_size,
             tokio::runtime::Handle::current(),
             crate::config::coroutine_timeout(config.script.handler_timeout_secs),
         );
+        // `script.direct_dispatch`: on only if a handler driven without an
+        // asyncio task behaves on this interpreter (it says so if not).
+        crate::script::runner::configure(config.script.direct_dispatch.is_on(), &async_pool);
 
         // Spin up the synchronous Python executor pool — a fixed set of
         // never-reaped OS threads that all `Python::attach` handler
@@ -603,6 +624,15 @@ impl SiphonServer {
             bound = sizing.bound.as_str(),
             "resolved synchronous Python executor pool sizing"
         );
+        if let Some(requested) = sizing.max_raised_from {
+            warn!(
+                sync_pool_max = requested,
+                core_threads = sizing.core_threads,
+                max_threads = sizing.max_threads,
+                "script.sync_pool_max is below the core pool size and was raised to it; \
+                 set script.sync_pool_size as well to cap the pool lower"
+            );
+        }
         let core_threads = sizing.core_threads;
         let max_threads = sizing.max_threads;
         // Bound the queue (load-shed, not unbounded growth) and arm the pool
@@ -623,7 +653,12 @@ impl SiphonServer {
         // Whole-process liveness, which the pool watchdog cannot judge.
         crate::script::liveness::start_from_config(&config.script);
 
-        dispatcher::inject_python_singletons(&config);
+        // One manager for the `cache` namespace, subscribe_state and LCR: one
+        // connection and one reachability state per configured cache.
+        let cache_manager = Arc::new(crate::cache::CacheManager::new(
+            config.cache.as_deref().unwrap_or(&[]),
+        ));
+        dispatcher::inject_python_singletons_with_cache(&config, Arc::clone(&cache_manager));
         // Media-engine async event channel (DTMF, media-timeout). Created before
         // init_rtpengine so the native siphon-rtp backend can forward events from
         // its control connection over the same channel the rtpengine NG event
@@ -889,7 +924,7 @@ impl SiphonServer {
         // --- Restore registrar contacts + iFC profiles from backend ---
         // Must run after ISC singleton init so ifc_store_arc() is available
         // for the iFC Redis restore in init_ifc_redis_backend().
-        init_registrar_backend(&config).await;
+        let registrar_backend_status = init_registrar_backend(&config).await;
 
         // --- Host-registered user namespaces ---
         // Run each factory under Python::attach, then store the resulting
@@ -1004,6 +1039,11 @@ impl SiphonServer {
                 None
             };
 
+        // --- Evict the stream bindings the restore brought back ---
+        // After the IPsec reconcile above, before any listener is up: see
+        // `evict_restored_stream_bindings`.
+        evict_restored_stream_bindings_at_startup();
+
         // --- STIR/SHAKEN namespace (siphon.stir) ---
         //
         // Must be wired BEFORE `ScriptEngine::new()` so the script's top-level
@@ -1055,9 +1095,6 @@ impl SiphonServer {
         // Source-script apps masked the bug because file-watcher reloads
         // re-run install_siphon_module after the singleton is set.
         {
-            let cache_manager = std::sync::Arc::new(crate::cache::CacheManager::new(
-                config.cache.as_deref().unwrap_or(&[]),
-            ));
             let mut store = crate::subscribe_state::SubscribeStore::new();
             if let Some(ref cfg) = config.subscribe_state {
                 if let Some(ref cache_name) = cfg.cache {
@@ -1147,16 +1184,12 @@ impl SiphonServer {
         // siphon caches it and executes the ordered route set against the
         // gateway health/failover machinery.
         if let Some(ref lcr_config) = config.lcr {
-            // The LCR client keeps its own CacheManager over the same `cache:`
-            // config. Its L2 (Redis) is shared by key with every replica, so a
-            // decision cached on one node is reused fleet-wide; only the L1 LRU
-            // is process-local (fine — the `lcr` cache isn't touched via the
-            // `cache` namespace).
+            // Its L2 (Redis) is shared by key with every replica, so a decision
+            // cached on one node is reused fleet-wide; the L1 LRU is
+            // process-local.
             let (cache_handle, cache_name) = match lcr_config.cache.as_ref() {
                 Some(name) => {
-                    let manager = Arc::new(crate::cache::CacheManager::new(
-                        config.cache.as_deref().unwrap_or(&[]),
-                    ));
+                    let manager = Arc::clone(&cache_manager);
                     if manager.has_cache(name) {
                         (Some(manager), Some(name.clone()))
                     } else {
@@ -1246,6 +1279,8 @@ impl SiphonServer {
             }
             info!("extension tasks started");
         }
+        // `script.gc`: last, so what the extensions built is frozen as well.
+        crate::script::gc_control::apply(&config.script.gc);
 
         // --- Kernel firewall (nf_tables) — opt-in, needs CAP_NET_ADMIN ---
         // Programs banned sources into a kernel set so abusive traffic is
@@ -1693,7 +1728,6 @@ impl SiphonServer {
         // Created before TCP/TLS listeners so outbound messages on those
         // transports can fall back to the pool when no inbound connection
         // matches the requested `ConnectionId`.
-        let pool_tos = global_dscp.filter(|&d| d > 0).map(config::dscp_to_tos);
         let pool_local_addr = first_listen_addr.unwrap_or_else(|| "0.0.0.0:5060".parse().unwrap());
         // Outbound client-certificate (mutual TLS): when `tls.client_certificate`
         // + `tls.client_private_key` are configured, siphon presents that client
@@ -1775,12 +1809,13 @@ impl SiphonServer {
                 Arc::clone(&tcp_connection_map),
                 inbound_tx.clone(),
                 pool_local_addr,
-                pool_tos,
+                global_dscp.filter(|&d| d > 0).map(config::dscp_to_tos),
                 Some(stream_connections.clone()),
                 crlf_pong_tracker.clone(),
                 Arc::clone(&tls_client_configs.unverified),
             )
-            .with_tls_configs(tls_client_configs),
+            .with_tls_configs(tls_client_configs)
+            .with_listen_addrs(&listen_addrs),
         );
 
         // Hot-reload the outbound client certificate alongside the inbound
@@ -2513,6 +2548,9 @@ impl SiphonServer {
         for participant in std::mem::take(&mut self.lifecycle_participants) {
             drain.participants.register(participant);
         }
+        // Probes each cache's Redis; `/admin/ready` is 503 while one is down.
+        cache_manager.watch_backends(&drain.participants);
+        register_registrar_backend_readiness(registrar_backend_status, &drain.participants);
 
         // --- HTTP admin API (health/readiness probes + registration inspection) ---
         let config_reloader = config_document.map(|(path, document)| {
@@ -2586,17 +2624,6 @@ impl SiphonServer {
         // Keep the sender alive for the lifetime of the server so the listener
         // task never sees a "channel closed" error when no DTMF activity happens.
         let _rtpengine_events_keepalive = rtpengine_events_tx;
-
-        // Evict connection-oriented contacts restored from the backend
-        if let Some(registrar) = crate::script::api::registrar_arc() {
-            let evicted = registrar.evict_connection_oriented();
-            if evicted > 0 {
-                info!(
-                    evicted,
-                    "evicted connection-oriented contacts after restart"
-                );
-            }
-        }
 
         info!("{product_name} ready — press Ctrl+C to stop");
 

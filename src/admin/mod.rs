@@ -406,10 +406,10 @@ async fn call_hangup_handler(Path(call_id): Path<String>) -> Response {
         })
         .unwrap_or((false, false));
 
-    let terminated = if answered {
+    // An answered call is BYEd, one siphon placed that has not answered is
+    // CANCELled (RFC 3261 §9.1): the same call decides which, against its 2xx.
+    let terminated = if answered || originated {
         crate::dispatcher::b2bua_terminate_call(&call_id, Some("admin"))
-    } else if originated {
-        crate::dispatcher::b2bua_cancel_originated_call(&call_id, Some("admin"))
     } else {
         crate::dispatcher::b2bua_reject_call(&internal_id, 603, "Decline")
     };
@@ -947,6 +947,7 @@ async fn metrics_json_handler(State(state): State<AdminState>) -> impl IntoRespo
             "queue_depth": metrics.pyexec_queue_depth.get(),
             "jobs_completed": metrics.pyexec_jobs_completed_total.get(),
             "jobs_shed": metrics.pyexec_jobs_shed_total.get(),
+            "queue_wait": crate::script::py_executor::queue_wait_seconds().map(crate::metrics::histogram_summary),
             // Not a pool figure, but read with them: a pinned asyncio driver
             // stops every coroutine on it while the pool itself looks healthy.
             "async_drivers_stalled": metrics.async_drivers_stalled.get(),
@@ -996,7 +997,7 @@ async fn metrics_json_handler(State(state): State<AdminState>) -> impl IntoRespo
             "inbound_answers_by_result_code":
                 crate::metrics::int_counter_vec_by_label(&metrics.diameter_inbound_answers_total, "result_code"),
             "inbound_latency_by_command":
-                crate::metrics::histogram_vec_summary_by_label(&metrics.diameter_inbound_duration_seconds, "command"),
+                crate::metrics::histogram_vec_summary_merged_by_label(&metrics.diameter_inbound_duration_seconds, "command"),
         })),
         "rtpengine": state.features.media.then(|| serde_json::json!({
             "up": metrics.rtpengine_instances_up.get(),
@@ -1882,6 +1883,84 @@ mod tests {
         let json = json_of(response).await;
         assert_eq!(json["status"], "not_ready");
         assert_eq!(json["reason"], "no upstream peer up");
+    }
+
+    /// A cache as configured by default never holds readiness back: its Redis
+    /// refusing shows in the gauge, and the probe keeps answering 200.
+    #[cfg(feature = "redis-backend")]
+    #[tokio::test]
+    async fn ready_stays_200_while_a_cache_not_marked_required_cannot_reach_its_redis() {
+        let (state, drain) = state_with_participants(&[]);
+        let name = "admin_ready_unmarked";
+        let caches = Arc::new(crate::cache::CacheManager::new(&[
+            crate::config::NamedCacheConfig {
+                name: name.to_string(),
+                // Nothing listens on port 1: every connect is refused.
+                target: ("redis://127.0.0.1:1".to_string()).into(),
+                local_ttl_secs: None,
+                local_max_entries: None,
+                required_for_readiness: false,
+            },
+        ]));
+        caches.watch_backends(&drain.participants);
+        // Up to the first failed probe, and for a while after it: the fetch
+        // is refused at once only after the backend was found down.
+        let mut found_down = false;
+        for _ in 0..200 {
+            let response = router(state.clone(), None, false)
+                .oneshot(Request::get("/admin/ready").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_of(response).await["status"], "ready");
+            if found_down {
+                break;
+            }
+            let before = crate::metrics::cache::errors(name, "get");
+            assert!(caches.fetch(name, "key").await.is_none());
+            found_down = crate::metrics::cache::errors(name, "get") > before
+                && !crate::metrics::cache::backend_up(name);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(found_down, "the unreachable backend was never noticed");
+        assert!(!crate::metrics::cache::backend_up(name));
+    }
+
+    /// A cache marked required whose Redis refuses takes the node out of
+    /// rotation through the probe an orchestrator reads.
+    #[cfg(feature = "redis-backend")]
+    #[tokio::test]
+    async fn ready_returns_503_while_a_required_cache_cannot_reach_its_redis() {
+        let (state, drain) = state_with_participants(&[]);
+        let caches = Arc::new(crate::cache::CacheManager::new(&[
+            crate::config::NamedCacheConfig {
+                name: "admin_ready_flows".to_string(),
+                // Nothing listens on port 1: every connect is refused.
+                target: ("redis://127.0.0.1:1".to_string()).into(),
+                local_ttl_secs: None,
+                local_max_entries: None,
+                required_for_readiness: true,
+            },
+        ]));
+        caches.watch_backends(&drain.participants);
+        let mut last = serde_json::Value::Null;
+        for _ in 0..200 {
+            let response = router(state.clone(), None, false)
+                .oneshot(Request::get("/admin/ready").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            last = json_of(response).await;
+            if last["reason"] == "cache 'admin_ready_flows': Redis backend unreachable" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(last["status"], "not_ready");
+        assert_eq!(
+            last["reason"],
+            "cache 'admin_ready_flows': Redis backend unreachable"
+        );
     }
 
     #[tokio::test]

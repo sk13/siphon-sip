@@ -1000,16 +1000,18 @@ impl PyProxyUtils {
             // exists only so the dispatcher's `UacSender::match_response`
             // silently consumes the matching response — without it, every
             // legitimate response logs "response for unknown branch (not ours)".
-            // The host the next hop was routed on is the name a verified TLS connection is checked against.
-            let tls_server_name = (transport == Transport::Tls).then(|| host.clone());
-            let receiver = uac.send_request_with_response_named(
-                message,
+            // A request over the MTU built for UDP leaves over TCP when
+            // the next hop takes it (RFC 3261 §18.1.1, `ResolvedEgress`).
+            // The host the next hop was routed on is the name a verified
+            // TLS connection is checked against.
+            let receiver = super::uac_resolved::ResolvedEgress::resolved(
+                &resolve_target,
                 target.address,
                 transport,
-                crate::transport::ConnectionId::default(),
-                None,
-                tls_server_name,
-            );
+            )
+            .with_server_name(&host)
+            .send(&uac, &resolver_clone, message)
+            .await;
             await_send_request_reply(uac, receiver, branch, wait_for_response, timeout).await
         })
     }

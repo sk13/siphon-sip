@@ -516,17 +516,6 @@ pub struct PyDiameterAnswer {
     copied_from_request: Mutex<Vec<(u32, u32)>>,
 }
 
-/// The AVPs an answer takes from its request. Every answer of the 3GPP
-/// applications lists Vendor-Specific-Application-Id and Auth-Session-State,
-/// with the values of the request: both as required on Cx and Sh (TS 29.229
-/// clause 6.1, TS 29.329 clause 6.1), Auth-Session-State as required and the
-/// other as optional on S6a, S6c and SGd (TS 29.272 clause 7.2, TS 29.338
-/// clauses 5.3.2 and 6.3.2).
-const APPLICATION_AVPS: [u32; 2] = [
-    dictionary::avp::VENDOR_SPECIFIC_APPLICATION_ID,
-    dictionary::avp::AUTH_SESSION_STATE,
-];
-
 impl PyDiameterAnswer {
     pub(crate) fn from_msg(msg: DiameterMsg) -> Self {
         Self {
@@ -535,32 +524,9 @@ impl PyDiameterAnswer {
         }
     }
 
-    /// An answer a handler is about to fill in, with the application AVPs of
-    /// `request` copied into the places the commands list them in:
-    /// Vendor-Specific-Application-Id after Session-Id, Auth-Session-State
-    /// before Origin-Host. A protocol error (3xxx) gets neither: it is the
-    /// generic answer-message of RFC 6733 section 7.2.
-    fn for_handler(request: &DiameterMsg, mut answer: DiameterMsg, result_code: u32) -> Self {
-        let mut copied = Vec::new();
-        if !(3000..4000).contains(&result_code) {
-            for code in APPLICATION_AVPS {
-                let Some(avp) = request.find(code, 0) else {
-                    continue;
-                };
-                let before = if code == dictionary::avp::AUTH_SESSION_STATE {
-                    dictionary::avp::ORIGIN_HOST
-                } else {
-                    dictionary::avp::RESULT_CODE
-                };
-                let position = answer
-                    .avps
-                    .iter()
-                    .position(|existing| existing.code == before && existing.vendor == 0)
-                    .unwrap_or(answer.avps.len());
-                answer.avps.insert(position, avp.clone());
-                copied.push((code, 0));
-            }
-        }
+    /// An answer a handler is about to fill in, `copied` naming the AVPs it
+    /// took from the request ([`forward::build_handler_answer`]).
+    fn for_handler(answer: DiameterMsg, copied: Vec<(u32, u32)>) -> Self {
         Self {
             msg: Arc::new(Mutex::new(answer)),
             copied_from_request: Mutex::new(copied),
@@ -684,11 +650,7 @@ impl PyDiameterAnswer {
         let (code, name_vendor) = resolve_code(code_or_name)?;
         let vendor = if vendor != 0 { vendor } else { name_vendor };
         let mut avp = build_avp(code, vendor, value)?;
-        // TS 29.229 §7.2.1: Supported-Features "within an answer application
-        // message ... shall never have the 'M' bit set" (in a request it has).
-        if code == dictionary::avp::SUPPORTED_FEATURES && vendor == dictionary::VENDOR_3GPP {
-            avp.flags &= !crate::diameter::codec::AVP_FLAG_MANDATORY;
-        }
+        forward::answer_avp_flags(&mut avp);
         self.take_copied(code, vendor)?;
         let mut msg = self.lock_mut()?;
         msg.remove(code, vendor);
@@ -1009,8 +971,10 @@ impl PyDiameterRequest {
     /// carries the request's Vendor-Specific-Application-Id and
     /// Auth-Session-State when the request has them, which the answers of
     /// the 3GPP applications list, unless `result_code` is a protocol error
-    /// (3xxx). Setting either yourself replaces the copy. Add the other
-    /// application AVPs (including grouped ones) with `set_avp`, or with
+    /// (3xxx). Setting either yourself replaces the copy. A Sy request
+    /// (application 16777302) has neither: its answer starts with the
+    /// request's Auth-Application-Id, which Sy lists as mandatory in every
+    /// answer. Add the other application AVPs (including grouped ones) with `set_avp`, or with
     /// `insert_avp` for an AVP the answer carries more than once.
     #[pyo3(signature = (result_code=2001, error_message=None))]
     fn answer(
@@ -1019,14 +983,14 @@ impl PyDiameterRequest {
         error_message: Option<String>,
     ) -> PyResult<PyDiameterAnswer> {
         let request = self.lock()?;
-        let answer = forward::build_answer(
+        let (answer, copied) = forward::build_handler_answer(
             &request,
             &self.local_origin_host,
             &self.local_origin_realm,
             result_code,
             error_message.as_deref(),
         );
-        Ok(PyDiameterAnswer::for_handler(&request, answer, result_code))
+        Ok(PyDiameterAnswer::for_handler(answer, copied))
     }
 
     /// Build an answer that refuses this request (alias of `answer` kept for
@@ -1061,70 +1025,29 @@ impl PyDiameterRequest {
     ) -> PyResult<Bound<'py, PyAny>> {
         // Snapshot everything out of `self` before the async block (no Python
         // objects may be held across the await).
-        let mut tree = self.lock()?.clone();
-        let local_origin_host = self.local_origin_host.clone();
-        let local_origin_realm = self.local_origin_realm.clone();
-        let inbound_hbh = self.inbound_hbh;
-        let inbound_e2e = self.inbound_e2e;
-        let previous_hop = self.peer.host.clone();
-        let client = Arc::clone(&peer.client);
-        let alternates = peer.alternates.clone();
-        let configured = peer.configured;
-        let timeout = Duration::from_secs_f64(timeout_secs.max(0.1));
+        let tree = self.lock()?.clone();
+        let inbound = crate::diameter::relay::Inbound {
+            hop_by_hop: self.inbound_hbh,
+            end_to_end: self.inbound_e2e,
+            previous_hop: self.peer.host.clone(),
+            local_origin: (
+                self.local_origin_host.clone(),
+                self.local_origin_realm.clone(),
+            ),
+        };
+        let backends = crate::diameter::relay::Backends {
+            first: Arc::clone(&peer.client),
+            alternates: peer.alternates.clone(),
+            configured: peer.configured,
+        };
+        let options = crate::diameter::relay::RelayOptions {
+            identity,
+            timeout: Duration::from_secs_f64(timeout_secs.max(0.1)),
+            retransmitted,
+        };
 
         crate::script::awaitable(py, async move {
-            // Every identity this node uses on the request: its own and the
-            // one it may put in the request's place (topology hiding).
-            let mut identities = vec![local_origin_host.clone()];
-            if let Some((origin_host, origin_realm)) = identity {
-                forward::rewrite_origin(&mut tree, &origin_host, &origin_realm);
-                identities.push(origin_host);
-            }
-            // The peer it came from; for a connection whose peer gave no
-            // identity, the request's own origin.
-            let previous_hop = if previous_hop.is_empty() {
-                tree.get_str(dictionary::avp::ORIGIN_HOST)
-                    .unwrap_or_default()
-            } else {
-                previous_hop
-            };
-
-            // Loop detection + Route-Record append.
-            let identities: Vec<&str> = identities.iter().map(String::as_str).collect();
-            if let Err(error) = forward::prepare_forward(&mut tree, &identities, &previous_hop) {
-                let answer = forward::build_error_answer(
-                    &tree,
-                    &local_origin_host,
-                    &local_origin_realm,
-                    error.result_code(),
-                    &error.to_string(),
-                );
-                return Ok(PyDiameterAnswer::from_msg(answer));
-            }
-
-            // Fresh outbound hop-by-hop; End-to-End is preserved. Every answer
-            // this node makes from here on goes back with the inbound one
-            // (RFC 6733 section 6.2).
-            // A retransmission keeps its T bit on the relayed copy (RFC 6733
-            // section 3); answers mask it off (forward::answer_in keeps only P).
-            if retransmitted {
-                tree.flags |= crate::diameter::codec::FLAG_RETRANSMITTED;
-            }
-            tree.hop_by_hop = inbound_hbh;
-            tree.end_to_end = inbound_e2e;
-            let policy = crate::diameter::retry::current();
-            let answer = crate::diameter::overload_agent::relay(
-                &policy,
-                &mut tree,
-                crate::diameter::overload_agent::Target {
-                    first: &client,
-                    alternates: &alternates,
-                    configured,
-                },
-                timeout,
-                (&local_origin_host, &local_origin_realm),
-            )
-            .await;
+            let answer = crate::diameter::relay::relay(tree, inbound, backends, options).await;
             Ok(PyDiameterAnswer::from_msg(answer))
         })
     }
@@ -2219,6 +2142,113 @@ mod tests {
         });
     }
 
+    /// A Sy Spending-Limit-Request as TS 29.219 clause 5.6.2 lists it: no
+    /// Auth-Session-State (clause 5.2) and a bare Auth-Application-Id.
+    fn py_sy_spending_limit_request() -> PyDiameterRequest {
+        PyDiameterRequest::new(
+            DiameterMsg {
+                flags: FLAG_REQUEST | FLAG_PROXIABLE,
+                command_code: dictionary::CMD_SPENDING_LIMIT,
+                application_id: dictionary::SY_APP_ID,
+                hop_by_hop: 0x1111,
+                end_to_end: 0x2222,
+                avps: vec![
+                    Avp::utf8(
+                        dictionary::avp::SESSION_ID,
+                        0,
+                        "pcrf.epc.mnc001.mcc001.3gppnetwork.org;7;7",
+                    ),
+                    Avp::u32(
+                        dictionary::avp::AUTH_APPLICATION_ID,
+                        0,
+                        dictionary::SY_APP_ID,
+                    ),
+                    Avp::utf8(
+                        dictionary::avp::ORIGIN_HOST,
+                        0,
+                        "pcrf.epc.mnc001.mcc001.3gppnetwork.org",
+                    ),
+                    Avp::u32(2904, dictionary::VENDOR_3GPP, 0),
+                ],
+            },
+            PyInboundPeer {
+                name: "pcrf".into(),
+                tenant: "default".into(),
+                addr: "192.0.2.5:5000".into(),
+                transport: "tcp".into(),
+                host: String::new(),
+            },
+            "ocs.epc.mnc001.mcc001.3gppnetwork.org".into(),
+            "epc.mnc001.mcc001.3gppnetwork.org".into(),
+        )
+    }
+
+    #[test]
+    fn a_sy_answer_carries_the_auth_application_id_and_no_session_state() {
+        // TS 29.219 clause 5.6.3 makes Auth-Application-Id mandatory in the
+        // SLA; the request's own is the application it answers.
+        pyo3::Python::initialize();
+        Python::attach(|_| {
+            let answer = py_sy_spending_limit_request().answer(2001, None).unwrap();
+            let msg = DiameterMsg::from_wire(&answer.to_wire().unwrap()).unwrap();
+            assert_eq!(msg.application_id, 16_777_302);
+            let identifiers: Vec<u32> = msg
+                .find_all(dictionary::avp::AUTH_APPLICATION_ID, 0)
+                .filter_map(Avp::as_u32)
+                .collect();
+            assert_eq!(identifiers, vec![dictionary::SY_APP_ID]);
+            assert!(msg.find(dictionary::avp::AUTH_SESSION_STATE, 0).is_none());
+            assert!(msg
+                .find(dictionary::avp::VENDOR_SPECIFIC_APPLICATION_ID, 0)
+                .is_none());
+        });
+    }
+
+    #[test]
+    fn a_sy_answer_takes_a_nested_policy_counter_status_report() {
+        // TS 29.219 clauses 5.3.3 and 5.3.5: the report holds the identifier,
+        // the status and the pending information, itself a group.
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let answer = py_sy_spending_limit_request().answer(2001, None).unwrap();
+            let report = py
+                .eval(
+                    c"[('Policy-Counter-Identifier', 'gold'),\
+                       ('Policy-Counter-Status', 'EXHAUSTED'),\
+                       ('Pending-Policy-Counter-Information', [\
+                           ('Policy-Counter-Status', 'VALID'),\
+                           ('Pending-Policy-Counter-Change-Time', 1_700_000_000)])]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let name = "Policy-Counter-Status-Report"
+                .into_pyobject(py)
+                .unwrap()
+                .into_any();
+            answer.insert_avp(&name, &report, 0).unwrap();
+            let msg = DiameterMsg::from_wire(&answer.to_wire().unwrap()).unwrap();
+            let group = msg
+                .find(2903, dictionary::VENDOR_3GPP)
+                .expect("Policy-Counter-Status-Report on the wire");
+            assert_eq!(group.flags & 0xC0, 0xC0, "V and M");
+            let AvpData::Grouped(children) = &group.value else {
+                panic!("a Policy-Counter-Status-Report is grouped");
+            };
+            let codes: Vec<u32> = children.iter().map(|child| child.code).collect();
+            assert_eq!(codes, vec![2901, 2902, 2905]);
+            let AvpData::Grouped(pending) = &children[2].value else {
+                panic!("a Pending-Policy-Counter-Information is grouped");
+            };
+            assert_eq!(
+                pending.iter().map(|child| child.code).collect::<Vec<_>>(),
+                vec![2902, 2906]
+            );
+            // Unix seconds go out as seconds since 1900 (RFC 6733 clause 4.3.1).
+            assert_eq!(pending[1].as_u32(), Some(1_700_000_000 + 2_208_988_800));
+        });
+    }
+
     #[test]
     fn answer_insert_avp_takes_a_code_and_a_vendor_like_set_avp() {
         pyo3::Python::initialize();
@@ -2617,5 +2647,46 @@ mod tests {
             dump.push('\n');
         }
         std::fs::write(&path, dump).expect("hex dump must be writable");
+    }
+
+    /// Emit the Sy SLA a handler builds with `request.answer()` and
+    /// `insert_avp`, for `scripts/validate_diameter_originate.sh` to feed to
+    /// tshark.
+    #[test]
+    fn emit_sy_answer_for_external_dissection() {
+        let Ok(path) = std::env::var("SIPHON_DIAMETER_SY_ANSWER_HEX_OUT") else {
+            return;
+        };
+        pyo3::Python::initialize();
+        let wire = Python::attach(|py| {
+            let answer = py_sy_spending_limit_request().answer(2001, None).unwrap();
+            let name = "Policy-Counter-Status-Report"
+                .into_pyobject(py)
+                .unwrap()
+                .into_any();
+            let gold = py
+                .eval(
+                    c"[('Policy-Counter-Identifier', 'gold'),\
+                       ('Policy-Counter-Status', 'EXHAUSTED'),\
+                       ('Pending-Policy-Counter-Information', [\
+                           ('Policy-Counter-Status', 'VALID'),\
+                           ('Pending-Policy-Counter-Change-Time', 1_700_000_000)])]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let silver = py
+                .eval(
+                    c"[('Policy-Counter-Identifier', 'silver'), ('Policy-Counter-Status', 'VALID')]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            answer.insert_avp(&name, &gold, 0).unwrap();
+            answer.insert_avp(&name, &silver, 0).unwrap();
+            answer.to_wire().unwrap()
+        });
+        std::fs::write(&path, crate::diameter::cx_test_support::hex_dump(&wire))
+            .expect("hex dump must be writable");
     }
 }

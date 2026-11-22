@@ -55,7 +55,9 @@ mod identity;
 mod per_call;
 mod recording;
 mod scope;
+mod tee;
 mod waiters;
+mod x3_at_offer;
 use connection::connection_manager;
 #[cfg(test)]
 use events::{
@@ -67,6 +69,9 @@ pub use scope::CallScope;
 use scope::CallScopes;
 use waiters::Waiters;
 pub use waiters::{DigitRead, DigitReadEnd, DigitReadLimits};
+pub(crate) use x3_at_offer::PendingEnd;
+use x3_at_offer::{CallWatch, X3Features};
+pub use x3_at_offer::{EngineCall, EngineCallChange, EngineCallObserver, X3Feature};
 
 /// Read buffer chunk size for the control connection.
 const READ_CHUNK: usize = 8192;
@@ -137,7 +142,17 @@ pub(crate) fn profile_flags_from_ng(flags: &NgFlags) -> ProfileFlags {
         // siphon profile carries it: absent, the engine adds nothing.
         floor_fmtp: None,
         floor_keys: Vec::new(),
+        // Floor and transmission control (siphon-rtp 0.20): siphon offers no
+        // MCX floor, so none is configured.
+        media_srtcp_keys: Vec::new(),
+        transmission_control_formats: Vec::new(),
+        floor_channel_label: None,
         key_mgmt: None,
+        // Forwarding-room video is a conference verb's, and how a relayed call
+        // carries `m=video` has no profile key yet: both stay at the engine's
+        // defaults, which serialise away, so every frame is what it was.
+        video: None,
+        video_relay: siphon_rtp_proto::VideoRelay::Passthrough,
     }
 }
 
@@ -245,6 +260,9 @@ pub struct SiphonRtpClient {
     /// The scope every frame naming a call carries (`media.siphon_rtp.scope`),
     /// and the per-call scopes scripts named in its place.
     scopes: Arc<CallScopes>,
+    /// Which X3 features the connected engine listed in `node_info`, when it
+    /// has been asked on this connection.
+    x3_features: Arc<X3Features>,
     /// Active call-ids (offer→insert, delete→remove) — mirrors `RtpEngineSet`'s
     /// affinity count for the `rtpengine.active_sessions` Python getter.
     sessions: DashMap<String, ()>,
@@ -295,11 +313,13 @@ impl SiphonRtpClient {
         let (connected_tx, connected_rx) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
         let scopes = Arc::new(CallScopes::new(scope));
+        let x3_features = Arc::new(X3Features::default());
 
         tokio::spawn(connection_manager(
             address,
             control_secret,
             Arc::clone(&scopes),
+            Arc::clone(&x3_features),
             timeout_ms,
             Arc::clone(&pending),
             Arc::clone(&play_pending),
@@ -321,6 +341,7 @@ impl SiphonRtpClient {
             writer,
             connected: connected_rx,
             scopes,
+            x3_features,
             sessions: DashMap::new(),
             _shutdown_tx: shutdown_tx,
         })
@@ -346,8 +367,18 @@ impl SiphonRtpClient {
         scope: Option<&CallScope>,
         command: Command,
     ) -> Result<CmdResult, RtpEngineError> {
+        self.request_framed(scope.or(self.scopes.node()), command)
+            .await
+    }
+
+    /// Send `command` in a frame carrying exactly `frame_scope`: none for a
+    /// verb that names a conference room and not a call.
+    async fn request_framed(
+        &self,
+        frame_scope: Option<&CallScope>,
+        command: Command,
+    ) -> Result<CmdResult, RtpEngineError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame_scope = scope.or(self.scopes.node());
         let bytes = scope::encode_request(frame_scope, &Request { id, command })
             .map_err(|error| RtpEngineError::Protocol(format!("frame encode failed: {error}")))?;
 
@@ -361,7 +392,14 @@ impl SiphonRtpClient {
         .await;
 
         match outcome {
-            Ok(result) => result,
+            Ok(result) => {
+                // Whoever asked, and for whatever feature: the answer also
+                // says what this engine can intercept.
+                if let Ok(CmdResult::NodeInfo { node }) = &result {
+                    self.x3_features.record(&node.features);
+                }
+                result
+            }
             Err(_) => {
                 self.pending.remove(&id);
                 Err(RtpEngineError::Timeout {
@@ -509,8 +547,13 @@ impl SiphonRtpClient {
         from_tag: &str,
         request: &RecordingRequest<'_>,
     ) -> Result<String, RtpEngineError> {
-        if recording::needs_feature_check(request.format) {
-            recording::require_ogg_opus(self.request_in(None, Command::NodeInfo).await?)?;
+        let features = recording::required_features(request);
+        if !features.is_empty() {
+            recording::require_features(
+                self.request_in(None, Command::NodeInfo).await?,
+                &features,
+                "this recording",
+            )?;
         }
         let result = self
             .request(recording::start_command(call_id, from_tag, request))
@@ -956,6 +999,7 @@ impl SiphonRtpClient {
                 direction: proto_ws_tee_direction(direction),
                 channels,
                 sample_rate,
+                additional_sources: Vec::new(),
             })
             .await?,
         )
@@ -1059,18 +1103,6 @@ impl SiphonRtpClient {
         )
     }
 
-    /// Stop X3 content delivery for a call. Idempotent — the engine does not
-    /// treat detaching a call with no interception as an error.
-    pub async fn detach_x3(&self, call_id: &str, from_tag: &str) -> Result<(), RtpEngineError> {
-        expect_ok(
-            self.request(Command::DetachX3 {
-                call_id: call_id.to_string(),
-                from_tag: from_tag.to_string(),
-            })
-            .await?,
-        )
-    }
-
     /// Liveness check — `Ping` → `Pong`.
     pub async fn ping(&self) -> Result<(), RtpEngineError> {
         match self.request(Command::Ping).await? {
@@ -1127,6 +1159,8 @@ pub struct SiphonRtpClientSet {
     counter: AtomicU64,
     /// Call-ID → client index affinity.
     affinity: DashMap<String, usize>,
+    /// Who is told of each engine call the set creates or ends.
+    calls: CallWatch,
 }
 
 impl SiphonRtpClientSet {
@@ -1179,6 +1213,7 @@ impl SiphonRtpClientSet {
             total_weight: running_total,
             counter: AtomicU64::new(0),
             affinity: DashMap::new(),
+            calls: CallWatch::default(),
         }))
     }
 
@@ -1293,6 +1328,7 @@ impl SiphonRtpClientSet {
             .answer_local(call_id, from_tag, offer_sdp, flags)
             .await?;
         self.bind_affinity(call_id);
+        self.calls.answered_locally(call_id, from_tag, flags);
         Ok(result)
     }
 
@@ -1593,11 +1629,6 @@ impl SiphonRtpClientSet {
             .await
     }
 
-    /// Stop X3 content delivery on the instance owning this call.
-    pub async fn detach_x3(&self, call_id: &str, from_tag: &str) -> Result<(), RtpEngineError> {
-        self.select(call_id).detach_x3(call_id, from_tag).await
-    }
-
     /// Ping any one instance (the first). For quick health checks.
     pub async fn ping(&self) -> Result<(), RtpEngineError> {
         match self.clients.first() {
@@ -1795,6 +1826,8 @@ mod tests {
                                 duration_ms: None,
                                 to_tag: None,
                                 stats: None,
+                                streams: Vec::new(),
+                                video_declined: None,
                                 play_id: None,
                                 recording_id: None,
                             },
@@ -1803,6 +1836,8 @@ mod tests {
                                 duration_ms: None,
                                 to_tag: None,
                                 stats: None,
+                                streams: Vec::new(),
+                                video_declined: None,
                                 play_id: None,
                                 recording_id: None,
                             },
@@ -1880,6 +1915,8 @@ mod tests {
                                 duration_ms: None,
                                 to_tag: None,
                                 stats: None,
+                                streams: Vec::new(),
+                                video_declined: None,
                                 play_id: None,
                                 recording_id: None,
                             },
@@ -1888,6 +1925,8 @@ mod tests {
                                 duration_ms: None,
                                 to_tag: None,
                                 stats: None,
+                                streams: Vec::new(),
+                                video_declined: None,
                                 play_id: None,
                                 recording_id: None,
                             },
@@ -1956,6 +1995,8 @@ mod tests {
                                     duration_ms: None,
                                     to_tag: None,
                                     stats: None,
+                                    streams: Vec::new(),
+                                    video_declined: None,
                                     play_id: None,
                                     recording_id: None,
                                 }
@@ -1965,6 +2006,8 @@ mod tests {
                                 duration_ms: None,
                                 to_tag: None,
                                 stats: None,
+                                streams: Vec::new(),
+                                video_declined: None,
                                 play_id: None,
                                 recording_id: None,
                             },
@@ -2199,6 +2242,7 @@ mod tests {
             egress_ssrc: None,
             payload_type: None,
             media_started_at_unix_ms: None,
+            video: None,
         };
         let converted = convert_leg_summary(with_text.clone());
         let stats = converted.text.expect("text stats carried");
@@ -2289,7 +2333,12 @@ mod tests {
             fax_passthrough: false,
             floor_fmtp: None,
             floor_keys: Vec::new(),
+            media_srtcp_keys: Vec::new(),
+            transmission_control_formats: Vec::new(),
+            floor_channel_label: None,
             key_mgmt: None,
+            video: None,
+            video_relay: siphon_rtp_proto::VideoRelay::Passthrough,
         };
 
         assert_eq!(profile_flags_from_ng(&ng), expected);
@@ -2542,10 +2591,92 @@ mod tests {
         let json = serde_json::to_value(Command::DetachX3 {
             call_id: "call-x3".into(),
             from_tag: "leg-a".into(),
+            xid: None,
+            delivery: None,
+            correlation_id: None,
         })
         .expect("serialize detach_x3");
         assert_eq!(json["call_id"], "call-x3");
         assert_eq!(json["from_tag"], "leg-a");
+    }
+
+    /// A detach of one delivery names it by the three values its attach
+    /// carried; a detach of the call names none, as before 0.26.0.
+    #[tokio::test]
+    async fn a_detach_of_one_delivery_names_its_warrant_address_and_correlation() {
+        use crate::rtpengine::events::X3Delivery;
+        use crate::rtpengine::test_native_engine::NativeTestEngine;
+        let engine = NativeTestEngine::start_with_x3_026().await;
+        let backend = engine.backend();
+        let delivery = X3Delivery {
+            xid: [0x11; 16],
+            address: "192.0.2.50:42069".to_string(),
+            correlation_id: 0x0102_0304_0506_0708,
+        };
+        backend
+            .detach_x3_delivery("call-x3", "leg-a", &delivery)
+            .await
+            .expect("idempotent on a call with no interception");
+        backend
+            .detach_x3("call-x3", "leg-a")
+            .await
+            .expect("idempotent");
+        let detached = engine.commands("detach_x3");
+        assert_eq!(detached.len(), 2);
+        assert_eq!(detached[0].x3_delivery.as_ref(), Some(&delivery));
+        assert_eq!(detached[1].x3_delivery, None, "the whole call");
+        assert_eq!(
+            (detached[0].call_id.as_str(), detached[0].from_tag.as_str()),
+            ("call-x3", "leg-a")
+        );
+    }
+
+    /// An engine that carries several deliveries names the one a loss or an
+    /// end is about. One from before it names none, and an event with only
+    /// part of a name names no delivery either.
+    #[test]
+    fn an_x3_loss_and_end_carry_the_delivery_the_engine_names() {
+        use crate::rtpengine::events::X3Delivery;
+        let xid = [0x22; 16];
+        let named = X3Delivery {
+            xid,
+            address: "192.0.2.50:42069".to_string(),
+            correlation_id: 4242,
+        };
+        let ended = |xid: Option<Xid>, delivery: Option<&str>, correlation_id| match convert_event(
+            Event::X3Ended {
+                call_id: "call-x3".into(),
+                from_tag: "leg-a".into(),
+                xid,
+                delivery: delivery.map(str::to_string),
+                correlation_id,
+                reason: X3EndReason::Detached,
+                delivered: 1,
+                dropped: 0,
+            },
+        ) {
+            RtpEngineEvent::X3Ended(ended) => ended.delivery,
+            other => panic!("expected X3Ended, got {other:?}"),
+        };
+        let (some_xid, address) = (Some(Xid::from_bytes(xid)), Some("192.0.2.50:42069"));
+        assert_eq!(ended(some_xid, address, Some(4242)), Some(named.clone()));
+        assert_eq!(ended(None, None, None), None, "an engine before 0.26.0");
+        assert_eq!(ended(some_xid, address, None), None);
+        assert_eq!(ended(None, address, Some(4242)), None);
+
+        match convert_event(Event::X3Loss {
+            call_id: "call-x3".into(),
+            from_tag: "leg-a".into(),
+            xid: some_xid,
+            delivery: address.map(str::to_string),
+            correlation_id: Some(4242),
+            dropped: 1,
+            delivered: 2,
+            dropped_since_ms: 3,
+        }) {
+            RtpEngineEvent::X3Loss(loss) => assert_eq!(loss.delivery, Some(named)),
+            other => panic!("expected X3Loss, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2578,6 +2709,9 @@ mod tests {
         let converted = convert_event(Event::X3Loss {
             call_id: "call-x3".into(),
             from_tag: "leg-a".into(),
+            xid: None,
+            delivery: None,
+            correlation_id: None,
             dropped: 17,
             delivered: 900,
             dropped_since_ms: 5_000,
@@ -2600,6 +2734,9 @@ mod tests {
         let ended = |reason| match convert_event(Event::X3Ended {
             call_id: "call-x3".into(),
             from_tag: "leg-a".into(),
+            xid: None,
+            delivery: None,
+            correlation_id: None,
             reason,
             delivered: 1_000,
             dropped: 0,
@@ -2619,6 +2756,9 @@ mod tests {
         match convert_event(Event::X3Ended {
             call_id: "call-x3".into(),
             from_tag: "leg-a".into(),
+            xid: None,
+            delivery: None,
+            correlation_id: None,
             reason: X3EndReason::TransportError,
             delivered: 812,
             dropped: 44,
@@ -2641,6 +2781,7 @@ mod tests {
     #[test]
     fn attach_ws_tee_carries_sample_rate() {
         let json = serde_json::to_value(Command::AttachWsTee {
+            additional_sources: Vec::new(),
             call_id: "call-tee".into(),
             from_tag: "leg-a".into(),
             ws_uri: "wss://asr.invalid/tee".into(),
@@ -3173,6 +3314,7 @@ mod tests {
             egress_ssrc: None,
             payload_type: None,
             media_started_at_unix_ms: Some(1_790_000_000_123),
+            video: None,
         };
         let far = ProtoLegSummary {
             tag: "far-tag".into(),
@@ -3197,6 +3339,7 @@ mod tests {
             egress_ssrc: None,
             payload_type: None,
             media_started_at_unix_ms: None,
+            video: None,
         };
         match convert_event(Event::CallSummary {
             call_id: "call-9".into(),
@@ -3269,6 +3412,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3321,6 +3466,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3367,6 +3514,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3410,6 +3559,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: Some(play_id),
                         recording_id: None,
                     },
@@ -3623,6 +3774,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3668,6 +3821,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3683,6 +3838,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3815,6 +3972,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3839,6 +3998,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3885,6 +4046,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: None,
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },
@@ -3967,6 +4130,8 @@ mod tests {
                         duration_ms: None,
                         to_tag: None,
                         stats: Some(SessionStats::default()),
+                        streams: Vec::new(),
+                        video_declined: None,
                         play_id: None,
                         recording_id: None,
                     },

@@ -90,7 +90,9 @@ pub use registrar::{
     LivenessDeregMode, PostgresBackendConfig, RedisBackendConfig, RegistrarBackendType,
     RegistrarConfig, RegistrarLivenessConfig,
 };
-pub use script::{coroutine_timeout, ReloadMode, ScriptConfig};
+pub use script::{
+    coroutine_timeout, DirectDispatch, ReloadMode, ScriptConfig, ScriptGcConfig, GC_THRESHOLD_MAX,
+};
 pub use security::{
     ApiBanConfig, ConnectionLimitsConfig, CrlfKeepaliveConfig, FailedAuthBanConfig, FirewallConfig,
     NatConfig, NatKeepaliveConfig, RateLimitConfig, ScannerBlockConfig, SecurityConfig,
@@ -543,6 +545,7 @@ impl Config {
         config.validate_media_profiles()?;
         config.validate_header_policies()?;
         config.validate_lawful_intercept()?;
+        config.validate_srs()?;
         config.validate_max_message_bytes()?;
         config.validate_control_tls()?;
         config.validate_admin_tls()?;
@@ -918,6 +921,25 @@ impl Config {
              (X1 provisioning and X2 IRI delivery work on every backend).",
             backend.as_str(),
         )))
+    }
+
+    /// The `srs:` block against the media backend and the control apps it
+    /// leans on ([`SrsConfig::validate`]).
+    fn validate_srs(&self) -> Result<()> {
+        let Some(srs) = self.srs.as_ref() else {
+            return Ok(());
+        };
+        let backend = self
+            .media
+            .as_ref()
+            .map(MediaConfig::backend)
+            .unwrap_or_default();
+        let apps: Vec<&str> = self
+            .control
+            .as_ref()
+            .map(|control| control.apps.iter().map(|app| app.name.as_str()).collect())
+            .unwrap_or_default();
+        srs.validate(backend, &apps).map_err(SiphonError::Config)
     }
 
     /// Refuse a `backend:` selector nothing dispatches to.

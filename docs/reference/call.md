@@ -21,8 +21,9 @@ one from nothing — click-to-dial, callbacks, outbound notification — so it w
 from a timer or an event callback, where no `Call` object exists at all.
 
 It returns as soon as the INVITE is on the wire, with the new leg's SIP Call-ID;
-it does **not** wait for the callee. Ringing and answer come back through the
-ordinary handlers (`@b2bua.on_answer`, `@b2bua.on_failure`, `@b2bua.on_bye`), and
+it does **not** wait for the callee. Ringing and answer come back through
+handlers (`@b2bua.on_originate_progress`, `@b2bua.on_answer`,
+`@b2bua.on_failure`, `@b2bua.on_bye`), and
 the returned Call-ID is the handle for `b2bua.terminate()` / `b2bua.refer()`.
 
 ```python
@@ -49,6 +50,43 @@ body has to carry an SDP offer — a body that carries none raises rather than
 placing a call the callee can only answer by offering into silence. The full
 argument set and its failure modes are below; the out-of-process twin is the
 control plane's [`originate` verb](control-plane.md#placing-a-call-originate).
+
+### Ringing on a leg the script placed: `@b2bua.on_originate_progress`
+
+`@b2bua.on_provisional` and `@b2bua.on_early_media` run for a callee's
+provisional responses that siphon relays to a caller. A leg placed with
+`b2bua.originate()` has no caller behind it, so its provisionals have a handler
+of their own:
+
+```python
+@b2bua.on_originate_progress
+def ringing(call_id, code, reason, reply):
+    # call_id is what b2bua.originate() returned
+    if code == 180:
+        held = held_caller_for(call_id)       # the script's own bookkeeping
+        if held is not None:
+            held.progress(180, "Ringing")     # tell the caller it is ringing
+```
+
+It runs for every 101-199 the called party sends on that leg, once per
+response and in the order they arrive, before `@b2bua.on_answer`: a `180`, a
+`183` with or without SDP. A `100 Trying` runs nothing (hop by hop, RFC 3261
+§16.7). `reply` is the response, to read (`reply.get_header()`, `reply.body`);
+nothing relays it, so changing it has no effect. The typical use is a server
+that holds a caller's INVITE while it rings the called party on a leg of its
+own, and answers the caller with `call.progress(180, ...)` when that party
+rings.
+
+A provisional sent reliably (`Require: 100rel`, RFC 3262) is acknowledged by
+siphon with a PRACK before the handler runs, and its retransmissions are
+discarded and run nothing. siphon does not ask for reliable provisionals on a
+leg it places; pass `headers={"Supported": "100rel"}` to `originate()` to allow
+them. When the INVITE carried no offer (`media=True`) and the reliable
+provisional carries one, the PRACK carries siphon's answer from the media engine
+(RFC 3262 §5) and the 2xx is then ACKed without a second one.
+
+A leg the control plane placed runs no handler: its progress is reported as
+`ChannelStateChange` events, as before.
 
 A placed call runs the RFC 4028 session timer of the `session_timer:` block, or
 the one `session_timer={"expires": 1800, "min_se": 90, "refresher": "b2bua"}`
@@ -470,6 +508,24 @@ a line break or NUL is refused too. The control plane's `answer`, `ring`,
 `progress` and `reject` verbs take the same `headers` object with the same
 rules ([control plane](control-plane.md)).
 
+The session timer of a call siphon answers itself is asked for with
+`call.session_timer()`, not with those headers. Called before `call.answer()`
+in the same handler, with nothing dialled and nothing handed over, it is
+negotiated against the caller's INVITE (RFC 4028 §9) and runs on the caller's
+dialog, the only one the call has. After
+`call.session_timer(expires=1800, min_se=90, refresher="uac")` a caller that
+lists `timer` in `Supported` and asks for no interval of its own gets
+`Session-Expires: 1800;refresher=uac` and `Require: timer` on the 200, and is
+released with a BYE 32 s before a session it did not refresh runs out (§10);
+with `refresher="uas"` or `"b2bua"` siphon refreshes that caller itself.
+
+What the caller asked for comes first, as §9 has it. A `Session-Expires`
+shorter than `expires` is the interval, and a refresher the caller named
+stands. A caller that does not support the extension cannot refresh: siphon
+refreshes it when it asked for an interval, or when `refresher` is `"uas"` or
+`"b2bua"`, and its dialog runs no session timer at all when it asked for none
+and `refresher` is `"uac"`.
+
 ## The Contact of siphon's own answer: `contact=`
 
 The Contact stays siphon's to build, but a script that answers the call itself
@@ -511,6 +567,17 @@ own, and `offer.reject()` refuses it. A handler that leaves it alone gets what
 siphon does without one: a refresh answered from the session in force, a
 change refused `488`.
 
+And it sees an offer from the caller of a call the media engine answered
+itself (`answer_local`, an anchored `call.progress()`). A handler that leaves
+it alone, or calls `offer.answer()` without an `sdp`, gets the engine's answer
+as without the hook; `offer.answer(sdp=…)` and `offer.reject()` decide it
+instead, and the engine is then not asked.
+
+The offer may arrive as one part of a `multipart/*` body beside a part of the
+service's own (RFC 5621 §3). `offer.sdp` is the SDP part, `offer.request.body`
+and `offer.request.content_type` the whole body, and what siphon keeps as the
+party's description, and hands the media engine, is the SDP part alone.
+
 ```python
 from siphon import b2bua, rtpengine
 
@@ -547,7 +614,15 @@ What the handler can do with it:
 
 - **Nothing**: the offer is relayed as without the hook.
 - **`offer.reject(code, reason)`** (300-699): siphon answers the offerer and
-  relays nothing; the session stays as it was.
+  relays nothing; the session stays as it was (RFC 3261 §14.2).
+- **`offer.reject(code, reason, body=…, content_type=…, headers={…})`**: the
+  refusal says why. The body goes on it as given (an MCPTT controlling
+  function's `application/vnd.3gpp.mcptt-info+xml`, TS 24.379 §6.3.3.1.14),
+  and the headers, such as `Warning` (RFC 3261 §20.43) or `Retry-After`, in
+  the mapping's order. The owned headers raise `ValueError` as on
+  `offer.answer(headers=…)` below, as do `body` without `content_type` or the
+  reverse and an empty `body`; a name or value that is not a `str` raises
+  `TypeError`. Nothing is decided when it raises.
 - **`offer.answer(sdp=None)`**: siphon answers the offerer itself and relays
   nothing. Without `sdp` the answer is the session in force toward the
   offerer (what siphon last sent it, the media engine's ports on an anchored
@@ -557,17 +632,60 @@ What the handler can do with it:
   alone, and keeping it as it is keeps the other party's media on the engine,
   where `rtpengine.play_media` reaches it. An offerless re-INVITE gets that
   session as siphon's offer. Streams that are keyed, use ICE or are grouped
-  cannot be answered this way and are refused `488`. With `sdp`, that SDP is
-  the answer. siphon puts its own `o=` on either (RFC 3264 §8).
+  (DTLS-SRTP, SDES, BUNDLE) took the media engine to agree, and are answered
+  this way only for an offer that asks for none of it again: the same streams,
+  addresses, keys, ICE credentials and grouping the party had, with any
+  direction. An ICE restart, a re-key or a moved stream is refused `488`. An
+  answer that says what the session in force says is sent as that session
+  was, at the same `o=` version; anything else, and an `sdp` of the script's,
+  goes under siphon's `o=` at the next one (RFC 3264 §8).
+- **`offer.answer(body=…, content_type=…)`**: a body sent with the answer, for
+  a service that carries a document of its own beside the session description.
+  A single part of any type goes out as the second part of a `multipart/mixed`
+  body after the SDP, under a boundary siphon draws (RFC 2046 §5.1.1). A
+  `multipart/*` body without an `application/sdp` part gets the SDP part
+  first, under its own boundary, which is the way to give a part headers of
+  its own. A `multipart/*` body with an SDP part, or an `application/sdp`
+  body, is the answer itself, as `sdp=` is, and the two together raise
+  `ValueError`. A 200 that carries no SDP (an UPDATE without an offer) carries
+  the body as given.
+- **`offer.answer(headers={…})`**: headers added to the 200, in the mapping's
+  order. The headers siphon owns on a response it sends raise `ValueError`,
+  the same list as `call.answer()`: `Via`, `From`, `To`, `Call-ID`, `CSeq`,
+  `Max-Forwards`, `Contact`, `Record-Route`, `Route`, `Content-Length`,
+  `Content-Type`, `RSeq`, `RAck`, `Require`, `Supported`, `Session-Expires`
+  and `Min-SE`. A name or value that is not a `str` raises `TypeError`.
+  Nothing is decided when `offer.answer()` raises.
+- **`offer.answer(supported=[…])`**: option tags added to the `Supported`
+  siphon writes on the 200 (RFC 3261 §20.37), after its own (`timer` when it
+  negotiated a session timer) and each once: an extension the service behind
+  the script implements, such as `tdialog` (RFC 4538) and `norefersub`
+  (RFC 4488), which an MCPTT controlling function advertises on its 200 to a
+  re-INVITE (TS 24.379 §10.1.1.4.7). `Require` stays siphon's. `100rel` and
+  `timer` are siphon's to negotiate and raise `ValueError`, as does a tag that
+  is not a token; a value that is not a list of `str` raises `TypeError`.
+
+```python
+@b2bua.on_reoffer
+def upgrade(call, offer):
+    # A participant raises the priority of its call: the request carries the
+    # service's part and Resource-Priority (RFC 4412), the media is unchanged.
+    if offer.kind == "refresh" and offer.request.get_header("Resource-Priority"):
+        offer.answer(body=service_info_xml,
+                     content_type="application/vnd.example.info+xml",
+                     headers={"Resource-Priority": "example.0"})
+```
 
 Every request is answered. A handler that raises, or an async one that runs
 past `script.handler_timeout_secs`, decides nothing and the offer is relayed.
 A crossing offer is answered `491 Request Pending` (RFC 3261 §14.1) before the
-script would see it. Not shown: a call siphon answered itself whose media
-session the engine answers for (the engine answers it), and a leg of a
-controller bridge. Shown, with nobody to relay to: a conference seat (above)
-and a call merged into a room with `b2bua.adopt_replaced`, whose far party's
-offer is answered from the session in force when the handler leaves it.
+script would see it. Not shown: a leg of a controller bridge
+(`b2bua.bridge()`, a control-plane `dial` that bridges), whose offers siphon
+relays between the two calls itself. Shown, with nobody to relay to: a
+conference seat and a call the engine answered itself (both above), a leg the
+script placed with `b2bua.originate()` and has not bridged, and a call merged
+into a room with `b2bua.adopt_replaced`, whose far party's offer is answered
+from the session in force when the handler leaves it.
 
 **Several handlers.** Every registered `@b2bua.on_reoffer` handler runs, in
 registration order, on the same `offer` object. Each `offer.answer()` or
@@ -603,6 +721,63 @@ In the SDK, `SipTestHarness.send_reoffer()` and `send_reoffer_answered()`
 drive both handlers:
 
 ::: siphon_sdk.reoffer.Reoffer
+
+## Re-offering a party: `b2bua.reoffer()`
+
+`await b2bua.reoffer(call_id, sdp=None, leg="caller", timeout_ms=32000,
+body=None, content_type=None, headers=None)` sends one party of a call a
+re-INVITE in its own dialog, from any context: the caller's (on a call siphon
+answered itself, its only dialog) or with `leg="callee"` the answered
+callee's. It is how a script tells a party something it did not ask about:
+RFC 7866's `a=record` when a recording ends by itself, or a change that is not
+in the media at all, such as the priority of a call.
+
+- **The offer** is `sdp` under siphon's `o=`, or with none the session in
+  force toward that party (the media engine's description on a call it
+  anchors) exactly as it was sent, its `o=` line included. Either goes out at
+  the dialog's next `o=` version (RFC 3264 §8). The other party is told
+  nothing.
+- **`body` with `content_type`** is sent with the offer (RFC 5621 §3), by the
+  rules of `offer.answer()`: a single part goes out as the second part of a
+  `multipart/mixed` body after the SDP, a `multipart/*` body without an SDP
+  part gets the SDP part first under its own boundary, and one with an SDP
+  part (or an `application/sdp` body) is the offer itself.
+- **`headers`** are added to the re-INVITE in the mapping's order. The headers
+  siphon writes on it raise `ValueError`: `Via`, `From`, `To`, `Call-ID`,
+  `CSeq`, `Max-Forwards`, `Contact`, `Route`, `Record-Route`,
+  `Content-Length`, `Content-Type`, `Require`, `Supported`, `Session-Expires`,
+  `Min-SE`, `RAck`, `RSeq` and `User-Agent`.
+- **The answer.** A 2xx is ACKed and makes the offer the session in force.
+  With no `sdp`, on a call the media engine answered itself (it is the far
+  side of the party's session), an answer that changes the party's media (an
+  address, a port, a direction, a key) is given to the engine as the party's
+  new description. In every other case the engine is told nothing: an offer
+  with the script's own `sdp` is not the engine's session, a session that
+  relays to a second party is not answered for one side, and a conference seat
+  takes no new description (an answer that moves a seat's media is logged and
+  the seat keeps the media it had).
+- **Glare** (RFC 3261 §14.1). A `491`, from the party or because an INVITE
+  toward it was already in progress, is waited out and the re-INVITE sent
+  again as a new request: after a random 0 to 2 seconds on a dialog whose
+  Call-ID the party generated, 2.1 to 4 seconds on one siphon generated, up to
+  three times within `timeout_ms`. While siphon's re-INVITE is in progress on
+  a call with no second party, a re-INVITE or an UPDATE with an offer from
+  that party is answered `491` (§14.2, RFC 3311 §5.2) without the script.
+
+It resolves to the final status code, `491` when the glare outlasted the
+retries or the time left, or `None` when no final response came within
+`timeout_ms`. `b2bua.session_sdp(call_id, leg="caller")` reads the session in
+force, for a script that re-offers it with one attribute changed.
+
+```python
+# Raise the priority of a call toward every other participant: the media is
+# unchanged, the service's part and Resource-Priority (RFC 4412) say what is.
+for participant in others:
+    status = await b2bua.reoffer(
+        participant, body=service_info_xml,
+        content_type="application/vnd.example.info+xml",
+        headers={"Resource-Priority": "example.0"})
+```
 
 ## An announcement, then the callee
 

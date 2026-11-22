@@ -344,7 +344,11 @@ pub(super) fn handle_request_after_queue(
                 let call_id = message.headers.get("Call-ID");
                 let from_tag = message.typed_from().ok().flatten().and_then(|na| na.tag);
                 if let (Some(cid), Some(ftag)) = (call_id, from_tag.as_deref()) {
-                    if let Some(session_arc) = state.session_store.get_by_dialog_key(cid, ftag) {
+                    if let Some(session_arc) =
+                        state
+                            .session_store
+                            .session_for_ack(cid, ftag, inbound.remote_addr)
+                    {
                         // Stamp before forwarding: the entry existed only to
                         // route this ACK, and what is still owed afterwards is
                         // absorbing a *retransmitted* ACK (the UAS sends one per
@@ -450,26 +454,16 @@ pub(super) fn handle_request_after_queue(
         "processing request"
     );
 
-    // --- SRS: detect inbound SIPREC INVITEs, ACKs, and BYEs ---
-    if let Some(ref srs_manager) = state.srs_manager {
-        if method == "INVITE" && is_siprec_invite(&message) {
-            handle_srs_invite(inbound, message, Arc::clone(srs_manager), state);
-            return;
-        }
-        let sip_call_id = message.headers.get("Call-ID").map(|s| s.to_string());
-        if let Some(ref call_id) = sip_call_id {
-            if srs_manager.is_srs_session(call_id) {
-                if method == "ACK" {
-                    debug!(call_id = %call_id, "SRS: absorbed ACK for recording session");
-                    return;
-                }
-                if method == "BYE" {
-                    handle_srs_bye(inbound, message, call_id, Arc::clone(srs_manager), state);
-                    return;
-                }
+    // --- SRS: SIPREC INVITEs and every request on a recording dialog ---
+    let (inbound, message) = match state.srs_manager.as_ref() {
+        Some(srs_manager) => {
+            match route_srs_request(inbound, message, &method, srs_manager, state) {
+                Some(not_the_srs) => not_the_srs,
+                None => return,
             }
         }
-    }
+        None => (inbound, message),
+    };
 
     // Graceful drain — reject NEW INVITEs only (in-dialog re-INVITEs identified
     // by To-tag must still flow so active calls can finish their renegotiation).
@@ -940,6 +934,31 @@ pub(super) fn handle_request_after_queue(
         request.set_reply_gate(Arc::clone(&gate));
         gate
     });
+
+    // From here until the handlers have returned a CANCEL has no session to
+    // find, only this (RFC 3261 §9.2): see `DispatcherState::scripted_invites`.
+    if let (true, Some(key)) = (method == "INVITE", server_key.as_ref()) {
+        match message_arc.lock() {
+            Ok(guard) => {
+                state.scripted_invites.insert(
+                    key.clone(),
+                    ScriptedInvite {
+                        request: guard.clone(),
+                        transport: inbound.transport,
+                        source_addr: inbound.remote_addr,
+                        connection_id: inbound.connection_id,
+                        inbound_local_addr: inbound.local_addr,
+                        relaying: false,
+                        cancelled: false,
+                        cancel_reasons: Vec::new(),
+                    },
+                );
+            }
+            Err(_) => {
+                error!("message_arc lock poisoned; a CANCEL during the script cannot be matched")
+            }
+        }
+    }
 
     // Call Python handlers. An `async def` one that suspends finishes this
     // request later, as another executor job, and frees this worker now.

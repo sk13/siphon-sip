@@ -33,6 +33,7 @@
     "sbi",
     "sdp",
     "srs",
+    "tasks",
     "timer"
   ],
   "types": {
@@ -127,7 +128,7 @@
       "reoffer": {
         "doc": "Re-offer one party of a call by its SIP Call-ID: a re-INVITE in the",
         "kind": "method_descriptor",
-        "sig": "($self, call_id, sdp=None, leg=\"caller\", timeout_ms=32000)"
+        "sig": "($self, call_id, sdp=None, leg=\"caller\", timeout_ms=32000, body=None, content_type=None, headers=None)"
       },
       "replace_peer": {
         "doc": "Replace one leg of an answered call with a freshly dialed target,",
@@ -874,7 +875,7 @@
       "rx_aar": {
         "doc": "Send an Rx AA-Request to authorize an IMS media session.",
         "kind": "method_descriptor",
-        "sig": "($self, session_id=None, framed_ip=None, framed_ipv6=None, media_components=None, af_application_id=\"IMS Services\", subscription_id=None, specific_actions=None, service_urn=None)"
+        "sig": "($self, session_id=None, framed_ip=None, framed_ipv6=None, media_components=None, af_application_id=\"IMS Services\", subscription_id=None, specific_actions=None, service_urn=None, mcptt_identifier=None, mcvideo_identifier=None, reservation_priority=None)"
       },
       "rx_str": {
         "kind": "method_descriptor",
@@ -1901,7 +1902,7 @@
       "answer": {
         "doc": "Answer the offer here and relay nothing to the other party, which",
         "kind": "method_descriptor",
-        "sig": "($self, sdp=None)"
+        "sig": "($self, sdp=None, body=None, content_type=None, headers=None, supported=None)"
       },
       "answer_direction": {
         "doc": "Which way ``answer_sdp`` has media flow, for the party that answered",
@@ -1938,7 +1939,7 @@
       "reject": {
         "doc": "Refuse the offer with ``code`` (300-699) and ``reason``; nothing is",
         "kind": "method_descriptor",
-        "sig": "($self, code, reason)"
+        "sig": "($self, code, reason, body=None, content_type=None, headers=None)"
       },
       "request": {
         "doc": "The re-INVITE or UPDATE as it arrived, for its headers. Only in",
@@ -2904,7 +2905,7 @@
       "create_session": {
         "doc": "Create an N5 app session for QoS policy authorization.",
         "kind": "method_descriptor",
-        "sig": "($self, af_app_id=\"IMS Services\", sip_call_id=None, supi=None, ue_ipv4=None, ue_ipv6=None, dnn=None, notif_uri=None, media_components=None, pcf_uri=None, events=None)"
+        "sig": "($self, af_app_id=\"IMS Services\", sip_call_id=None, supi=None, ue_ipv4=None, ue_ipv6=None, dnn=None, notif_uri=None, media_components=None, pcf_uri=None, events=None, mcptt_id=None, mc_video_id=None, res_prio=None)"
       },
       "delete_session": {
         "doc": "Delete an N5 app session.",
@@ -2919,7 +2920,7 @@
       "update_session": {
         "doc": "Update an N5 app session \u2014 media renegotiation (re-INVITE / UPDATE).",
         "kind": "method_descriptor",
-        "sig": "($self, session_id, media_components=None, events=None, notif_uri=None)"
+        "sig": "($self, session_id, media_components=None, events=None, notif_uri=None, mcptt_id=None, mc_video_id=None, res_prio=None)"
       }
     },
     "ScriptConfig": {
@@ -3241,7 +3242,7 @@
       "notify": {
         "doc": "Send an in-dialog NOTIFY with ``body``/``content_type``.",
         "kind": "method_descriptor",
-        "sig": "($self, body=None, content_type=None, state=None)"
+        "sig": "($self, body=None, content_type=None, state=None, headers=None)"
       },
       "refresh": {
         "doc": "Re-SUBSCRIBE to refresh the dialog. Only valid on dialogs",
@@ -3256,7 +3257,7 @@
       "terminate": {
         "doc": "Terminate the subscription dialog.",
         "kind": "method_descriptor",
-        "sig": "($self, reason=None, body=None, content_type=None)"
+        "sig": "($self, reason=None, body=None, content_type=None, headers=None)"
       }
     },
     "SubscribeStateNamespace": {
@@ -3293,6 +3294,13 @@
         "doc": "Originate an outbound SUBSCRIBE and capture the resulting dialog.",
         "kind": "method_descriptor",
         "sig": "($self, ruri, event, expires, accept=None, target_uri=None, headers=None, timeout_ms=2000, flow=None, route=..., body=None, content_type=None)"
+      }
+    },
+    "TasksNamespace": {
+      "gather": {
+        "doc": "Run `awaitables` at the same time and return their results as a list,",
+        "kind": "method_descriptor",
+        "sig": "($self, *awaitables, return_exceptions=False)"
       }
     },
     "TimerHandle": {

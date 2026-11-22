@@ -51,30 +51,20 @@ jobs:
       SIPHON_TEST_REDIS_URL: redis://127.0.0.1:6379
       SIPHON_TEST_POSTGRES_URL: postgresql://siphon:siphon@127.0.0.1:5432/siphon
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install SCTP system dependency
         if: ${{ matrix.sctp }}
         run: sudo apt-get update && sudo apt-get install -y libsctp-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # The tests run on the free-threaded CPython the packages ship
-      # (scripts/bundle-python.sh, pinned by version and SHA-256), not on a
+      # The tests run on the free-threaded CPython the packages ship, not on a
       # nightly or a GIL build: the stop-the-world tests only mean something
-      # on the interpreter siphon runs on. After the cache restore, so a cached
-      # target/ cannot overlay it.
-      - name: Stage the bundled free-threaded CPython
-        run: |
-          scripts/bundle-python.sh target/python-bundle
-          echo "PYO3_PYTHON=$GITHUB_WORKSPACE/target/python-bundle/bin/python3.14t" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=$(scripts/bundle-python.sh --print-rustflags target/python-bundle)" >> "$GITHUB_ENV"
-          # rustdoc links doctests with RUSTDOCFLAGS, never RUSTFLAGS, so
-          # without this every doctest fails to find -lpython3.14t.
-          echo "RUSTDOCFLAGS=$(scripts/bundle-python.sh --print-rustflags target/python-bundle)" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/python-bundle/lib" >> "$GITHUB_ENV"
+      # on the interpreter siphon runs on.
+      - uses: ./.github/actions/bundle-python
 
       - name: Run tests
         run: cargo test ${{ matrix.flags }}
@@ -109,8 +99,8 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -123,7 +113,7 @@ jobs:
     name: file size
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/check_file_size.py
       - run: scripts/check_too_many_lines_allows.py
       - run: scripts/check_disallowed_methods_allows.py
@@ -138,7 +128,7 @@ jobs:
     name: script await
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Prove the matcher still discriminates before trusting its verdict — a
       # gate that silently stops matching is how a check like this fails.
       - run: scripts/check_awaited_apis.py --self-test
@@ -156,26 +146,20 @@ jobs:
   # clippy lint or rustc warning into a hard failure so the clippy-clean
   # baseline cannot regress.
   clippy:
-    # Every job that installs Python with deadsnakes/action stays on 24.04:
-    # ubuntu-26.04 ships its own python3.14, which the action refuses to
-    # install over ("package python3.14 is not from deadsnakes").
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsctp-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: ./.github/actions/bundle-python
 
       # Lint three feature configs. The default build (SCTP off) and
       # `--all-features` (SCTP on, compiling the gated libsctp code) catch the
@@ -186,13 +170,13 @@ jobs:
       # call into a `#[cfg(feature = "redis-backend")]` function from an arm
       # that was not gated — and no job built it, so nothing said so.
       - name: Run clippy (default features)
-        run: PYO3_PYTHON=python3.14 cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run clippy (all features)
-        run: PYO3_PYTHON=python3.14 cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run clippy (no default features)
-        run: PYO3_PYTHON=python3.14 cargo clippy --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
 
   # ── Minimum supported Rust version ──────────────────────────────────────
   # Every other job builds with the current stable compiler, so nothing said
@@ -209,12 +193,7 @@ jobs:
     name: minimum rust
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsctp-dev
@@ -226,17 +205,19 @@ jobs:
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # master
         with:
           toolchain: ${{ steps.declared.outputs.version }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: ./.github/actions/bundle-python
 
       - name: Check (default features)
-        run: PYO3_PYTHON=python3.14 cargo check --locked
+        run: cargo check --locked
 
       - name: Check (all features)
-        run: PYO3_PYTHON=python3.14 cargo check --locked --all-features
+        run: cargo check --locked --all-features
 
   # ── Criterion bench compile gate ─────────────────────────────────────────
   # Keep the per-message hot-path criterion benches (benches/sip_hot_path.rs)
@@ -249,22 +230,19 @@ jobs:
   benches:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsctp-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: ./.github/actions/bundle-python
 
       - name: Compile benches (no run)
-        run: PYO3_PYTHON=python3.14 cargo bench --no-run --all-features
+        run: cargo bench --no-run --all-features
 
   # ── Dependency policy gate (cargo-deny) ─────────────────────────────────
   # The DETERMINISTIC half of cargo-deny: bans (duplicate / wildcard crates),
@@ -294,8 +272,8 @@ jobs:
           - name: control-sdk
             manifest: ./siphon-control-sdk/Cargo.toml
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: ${{ matrix.manifest }}
           command: check bans licenses sources
@@ -326,20 +304,17 @@ jobs:
       run:
         working-directory: siphon-bin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: siphon-bin
+
+      - uses: ./.github/actions/bundle-python
 
       # siphon-sigtran reaches kernel SCTP through async-sctp, which links
       # libsctp — needed to LINK the `sigtran` and `full` legs below, not just
@@ -352,42 +327,42 @@ jobs:
       # feature now, so this leg needs --no-default-features to still cover the
       # truly-empty build.
       - name: Build (no extensions)
-        run: PYO3_PYTHON=python3.14 cargo build --no-default-features
+        run: cargo build --no-default-features
 
       - name: Clippy (no extensions)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --no-default-features -- -D warnings
+        run: cargo clippy -p siphon-bin --no-default-features -- -D warnings
 
       # The default build — `http` and nothing else. This is what a bare
       # `cargo build -p siphon-bin` gets you, so it is worth its own leg.
       - name: Build (defaults)
-        run: PYO3_PYTHON=python3.14 cargo build
+        run: cargo build
 
       - name: Clippy (defaults)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin -- -D warnings
+        run: cargo clippy -p siphon-bin -- -D warnings
 
       # Feature on: pulls siphon-smpp + smpp34 and wires the `smpp` namespace.
       - name: Build (--features smpp)
-        run: PYO3_PYTHON=python3.14 cargo build --features smpp
+        run: cargo build --features smpp
 
       - name: Clippy (--features smpp)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --features smpp -- -D warnings
+        run: cargo clippy -p siphon-bin --features smpp -- -D warnings
 
       # siphon-http on its own, without the default pulling it in — proves the
       # feature still stands alone if the default ever changes back.
       - name: Build (--features http, no defaults)
-        run: PYO3_PYTHON=python3.14 cargo build --no-default-features --features http
+        run: cargo build --no-default-features --features http
 
       - name: Clippy (--features http, no defaults)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --no-default-features --features http -- -D warnings
+        run: cargo clippy -p siphon-bin --no-default-features --features http -- -D warnings
 
       # Same for siphon-sigtran: SIGTRAN/SS7 transport, routing and MAP/CAP/INAP
       # termination. This is the one module that mounts its surface through
       # `register_module_extension` rather than a single namespace.
       - name: Build (--features sigtran)
-        run: PYO3_PYTHON=python3.14 cargo build --features sigtran
+        run: cargo build --features sigtran
 
       - name: Clippy (--features sigtran)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --features sigtran -- -D warnings
+        run: cargo clippy -p siphon-bin --features sigtran -- -D warnings
 
       # Every module at once — the real drop-in binary, and the only leg that
       # catches cross-extension breakage: a version skew between two extension
@@ -395,10 +370,10 @@ jobs:
       # `full` is the aggregate in Cargo.toml, so a new module joins this leg
       # by being added there.
       - name: Build (--features full)
-        run: PYO3_PYTHON=python3.14 cargo build --features full
+        run: cargo build --features full
 
       - name: Clippy (--features full)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --features full -- -D warnings
+        run: cargo clippy -p siphon-bin --features full -- -D warnings
 
       # The floor siphon-bin declares, checked the way the `minimum rust` job
       # checks the library's: built with exactly that version, read from
@@ -416,7 +391,7 @@ jobs:
         run: rustup toolchain install ${{ steps.declared.outputs.version }} --profile minimal
 
       - name: Check with the declared minimum rust (--features full)
-        run: PYO3_PYTHON=python3.14 cargo +${{ steps.declared.outputs.version }} check --locked --features full
+        run: cargo +${{ steps.declared.outputs.version }} check --locked --features full
 
       # The release composition, and the one leg that is NOT a bit-rot guard.
       # Everything above resolves siphon-sip from git, so it can be green against
@@ -440,10 +415,10 @@ jobs:
         run: ../scripts/pin-siphon-sip-to-tree.sh
 
       - name: Build (patched to this tree — the released composition)
-        run: PYO3_PYTHON=python3.14 cargo build --features ui
+        run: cargo build --features ui
 
       - name: Clippy (patched to this tree — the released composition)
-        run: PYO3_PYTHON=python3.14 cargo clippy -p siphon-bin --features ui -- -D warnings
+        run: cargo clippy -p siphon-bin --features ui -- -D warnings
 
   # ── Release packaging: the bundled Python ──────────────────────────────
   # The .deb / .rpm / tarball carry their own free-threaded CPython and the
@@ -472,12 +447,12 @@ jobs:
             package: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         if: matrix.package
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.package
         with:
           key: packages
@@ -544,19 +519,19 @@ jobs:
       run:
         working-directory: siphon-control-sdk
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Before the Rust steps: the `siphon-control` crate links against this
       # interpreter, so `cargo test` over the workspace needs it present.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: siphon-control-sdk
 
@@ -608,13 +583,13 @@ jobs:
       run:
         working-directory: sdk
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # hatch-vcs derives the SDK version from git tags, so the SDK
           # build needs full history — a shallow clone hides the tags.
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -632,11 +607,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: rust-tests
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-sbom
         run: cargo install cargo-sbom
@@ -648,7 +623,7 @@ jobs:
         run: cargo sbom --output-format cyclone_dx_json_1_4 > sbom.cdx.json
 
       - name: Upload SBOMs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: |
@@ -670,12 +645,12 @@ jobs:
   build-image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build the siphon test image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           tags: sipp-siphon:latest
@@ -701,7 +676,7 @@ jobs:
         run: gzip -1 /tmp/sipp-siphon.tar
 
       - name: Upload the siphon image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-siphon-image
           path: /tmp/sipp-siphon.tar.gz
@@ -713,7 +688,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -747,7 +722,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-functional-logs
           path: |
@@ -764,7 +739,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -784,7 +759,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -803,7 +778,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -825,7 +800,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -840,7 +815,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -858,7 +833,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -878,7 +853,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -900,7 +875,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -923,7 +898,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -941,7 +916,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -964,7 +939,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1121,7 +1096,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-logs
           path: |
@@ -1155,7 +1130,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1193,7 +1168,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-reliable-prov-logs
           path: siphon-reliable-prov.log
@@ -1217,7 +1192,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1234,7 +1209,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-session-timer-floor-logs
           path: siphon-session-timer-floor.log
@@ -1259,7 +1234,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1305,7 +1280,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-a-leg-reliable-prov-logs
           path: siphon-a-leg-reliable-prov.log
@@ -1329,7 +1304,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1383,7 +1358,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-fork-logs
           path: siphon-b2bua-fork.log
@@ -1406,7 +1381,7 @@ jobs:
       SIPP_PROFILE: b2bua-on-failure
       SIPP_CALLER: sipp-b2bua-on-failure-uac
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1459,7 +1434,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-on-failure-logs
           path: siphon-b2bua-on-failure.log
@@ -1484,7 +1459,7 @@ jobs:
       SIPP_PROFILE: b2bua-admission
       SIPP_CALLER: sipp-b2bua-admission-uac
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1526,7 +1501,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-admission-logs
           path: siphon-b2bua-admission.log
@@ -1548,7 +1523,7 @@ jobs:
     env:
       SIPP_PROFILE: b2bua-admission-gateway
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1592,7 +1567,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-admission-gateway-logs
           path: siphon-b2bua-admission-gateway.log
@@ -1615,7 +1590,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1712,7 +1687,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-lcr-logs
           path: |
@@ -1733,7 +1708,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -1945,7 +1920,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-refer-logs
           path: |
@@ -1974,7 +1949,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2005,7 +1980,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-originate-logs
           path: |
@@ -2036,7 +2011,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2096,7 +2071,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-bridge-logs
           path: |
@@ -2127,7 +2102,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2182,7 +2157,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-dial-bridge-logs
           path: |
@@ -2210,7 +2185,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2344,7 +2319,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-control-logs
           path: |
@@ -2381,7 +2356,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2429,7 +2404,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-control-transfer-logs
           path: |
@@ -2453,7 +2428,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2474,7 +2449,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-invite-auth-logs
           path: |
@@ -2489,7 +2464,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2519,7 +2494,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-rtpproxy-logs
           path: |
@@ -2532,7 +2507,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2577,7 +2552,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-voice-ai-logs
           path: |
@@ -2589,7 +2564,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2644,7 +2619,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2685,7 +2660,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-reoffer-logs
           path: |
@@ -2697,7 +2672,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2726,7 +2701,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-refer-single-leg-logs
           path: |
@@ -2744,7 +2719,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2780,7 +2755,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-cx-icscf-logs
           path: |
@@ -2799,16 +2774,13 @@ jobs:
     runs-on: ubuntu-24.04
     needs: rust-tests
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/bundle-python
 
       - name: Extract the siphon-rtp binary from the published image
         # Pinned to the release siphon pins siphon-rtp-proto to, so this proves
@@ -2822,13 +2794,13 @@ jobs:
 
       - name: Smoke test against the real engine (NG + native control)
         run: |
-          SIPHON_RTP_BIN="$PWD/siphon-rtp" PYO3_PYTHON=python3.14 \
+          SIPHON_RTP_BIN="$PWD/siphon-rtp" \
             cargo test --test integration_tests -- --ignored --exact \
             siphon_rtp_tests::smoke_test_against_real_siphon_rtp --nocapture
 
       - name: Two seats in one conference room of the real engine hear each other
         run: |
-          SIPHON_RTP_BIN="$PWD/siphon-rtp" PYO3_PYTHON=python3.14 \
+          SIPHON_RTP_BIN="$PWD/siphon-rtp" \
             cargo test --test integration_tests -- --ignored --exact \
             siphon_rtp_tests::two_seats_in_a_real_siphon_rtp_room_hear_each_other --nocapture
 
@@ -2844,7 +2816,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2883,13 +2855,130 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-siphon-rtp-native-logs
           path: |
             siphon-rtp-native.log
             siphon-rtp-engine.log
             *.log
+
+  # ── SIPREC recording server (RFC 7866) against a real siphon-rtp ───────
+  # An SRC sends a SIPREC INVITE; siphon answers recvonly and the engine
+  # records each stream to a WAV file in a volume shared with siphon. A second
+  # INVITE without the RFC 7866 markers must be refused with 400.
+  sipp-srs:
+    runs-on: ubuntu-latest
+    needs: build-image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Load the siphon image
+        uses: ./.github/actions/load-siphon-image
+
+      - name: Start the real engine + siphon
+        run: docker compose -f sipp/docker-compose.yaml --profile srs up -d --wait srs-engine siphon-srs
+
+      - name: Not a recording session (no markers) gets 400
+        run: docker compose -f sipp/docker-compose.yaml --profile srs up --abort-on-container-exit --exit-code-from sipp-srs-no-markers-uac sipp-srs-no-markers-uac
+
+      - name: Accepted session (200 +sip.srs, recvonly + labels, RTP, BYE)
+        run: docker compose -f sipp/docker-compose.yaml --profile srs up --abort-on-container-exit --exit-code-from sipp-srs-uac sipp-srs-uac
+
+      - name: Two WAV files recorded in the session directory
+        run: docker compose -f sipp/docker-compose.yaml --profile srs-check run --rm srs-recordings-check
+
+      - name: Collect logs
+        if: always()
+        run: |
+          docker compose -f sipp/docker-compose.yaml --profile srs logs siphon-srs > siphon-srs.log 2>&1 || true
+          docker compose -f sipp/docker-compose.yaml --profile srs logs srs-engine > srs-engine.log 2>&1 || true
+
+      - name: Teardown
+        if: always()
+        run: docker compose -f sipp/docker-compose.yaml --profile srs --profile srs-check down -v --remove-orphans
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sipp-srs-logs
+          path: |
+            siphon-srs.log
+            srs-engine.log
+
+  # ── SIPREC recording server decided by a control application ───────────
+  # srs.app offers each session to a controller, which accepts (mono, or one
+  # stereo file with a live WebSocket tee), rejects, lets the handoff deadline
+  # lapse, or hangs up. A real siphon-rtp records the audio.
+  sipp-srs-control:
+    runs-on: ubuntu-latest
+    needs: build-image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Load the siphon image
+        uses: ./.github/actions/load-siphon-image
+
+      - name: Start the engine, sink, siphon and the recorder application
+        run: docker compose -f sipp/docker-compose.yaml --profile srs-control up -d --wait srs-engine srs-ws-sink siphon-srs-control srs-recorder-app
+
+      - name: Run the cases
+        run: |
+          set -u
+          compose="docker compose -f sipp/docker-compose.yaml"
+          verdict() {
+            # $1 case, $2 marker, $3 service. The line prints after the SRC is
+            # done (file close, StasisEnd), so poll for it.
+            local line="" attempt
+            for attempt in $(seq 1 40); do
+              if [ "$2" = CONTROL-VERDICT ]; then
+                line="$($compose --profile srs-control logs "$3" 2>&1 | grep CONTROL-VERDICT | grep "\"case\": \"$1\"" || true)"
+              else
+                line="$($compose --profile srs-control logs "$3" 2>&1 | grep "$2" || true)"
+              fi
+              [ -n "$line" ] && break
+              sleep 1
+            done
+            if [ -z "$line" ]; then echo "no $2 for '$1'"; return 1; fi
+            if echo "$line" | grep -q '"pass": false'; then echo "case '$1' failed:"; echo "$line"; return 1; fi
+            echo "ok: $1"
+          }
+          check() { $compose --profile srs-check run --rm srs-control-recordings-check python3 /check.py "$@"; }
+          run_case() {
+            $compose --profile srs-control up --abort-on-container-exit --exit-code-from "sipp-srs-control-$1-uac" "sipp-srs-control-$1-uac"
+            verdict "$1" CONTROL-VERDICT srs-recorder-app
+          }
+          run_case accept-stereo
+          verdict accept-stereo SRS-SINK-VERDICT srs-ws-sink
+          check /recordings/stereo 1 2
+          run_case metadata-update
+          check session=rs-ctl-meta 2 1
+          run_case reject
+          run_case deadline
+          run_case hangup
+
+      - name: Collect logs
+        if: always()
+        run: |
+          for service in siphon-srs-control srs-engine srs-recorder-app srs-ws-sink; do
+            docker compose -f sipp/docker-compose.yaml --profile srs-control logs "$service" > "$service.log" 2>&1 || true
+          done
+
+      - name: Teardown
+        if: always()
+        run: docker compose -f sipp/docker-compose.yaml --profile srs-control --profile srs-check down -v --remove-orphans
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sipp-srs-control-logs
+          path: |
+            siphon-srs-control.log
+            srs-engine.log
+            srs-recorder-app.log
+            srs-ws-sink.log
 
   # ── Real siphon-rtp: rtpengine NG shim (drop-in replacement) ───────────
   # Same script, same scenarios, same assertions as sipp-siphon-rtp-native —
@@ -2900,7 +2989,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2934,7 +3023,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-siphon-rtp-ng-logs
           path: |
@@ -2954,7 +3043,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -2996,7 +3085,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-voice-ai-real-logs
           path: |
@@ -3018,7 +3107,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -3088,7 +3177,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-b2bua-early-dial-logs
           path: |
@@ -3106,7 +3195,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -3132,7 +3221,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-rtpengine-logs
           path: |
@@ -3148,7 +3237,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -3180,7 +3269,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-rtpengine-real-logs
           path: |
@@ -3195,7 +3284,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-image
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
@@ -3227,7 +3316,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-rtpproxy-real-logs
           path: |
@@ -3269,13 +3358,13 @@ jobs:
       RTPPROXY_TOOLS_COMMIT: 630f75e22ab30c9856e6200f4bab29e938b990c2
       RTPPROXY_IMAGE: ghcr.io/sippy/rtpproxy@sha256:7cf39743917d836af56f9c4293d4c79d1e528938f2a9e7fa60a6039d8358f4a8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Load the siphon image
         uses: ./.github/actions/load-siphon-image
 
       - name: Check out the suite
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.SUITE_REPOSITORY }}
           ref: ${{ env.SUITE_COMMIT }}
@@ -3283,7 +3372,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out rtpproxy's control tools
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: sippy/rtpproxy
           ref: ${{ env.RTPPROXY_TOOLS_COMMIT }}
@@ -3317,7 +3406,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interop-call-suite-${{ matrix.mode }}-${{ matrix.control }}-logs
           path: suite-logs
@@ -3336,25 +3425,22 @@ jobs:
   sipp-b2bua-answer-fail:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/bundle-python
 
       - name: Install SIPp
         run: sudo apt-get update && sudo apt-get install -y sip-tester
 
       - name: Build siphon
-        run: PYO3_PYTHON=python3.14 cargo build --bin siphon
+        run: cargo build --bin siphon
 
       - name: A raised handler and call.terminate() must both fail the call
-        run: MODE=both PYO3_PYTHON=python3.14 scripts/b2bua_answer_fail_test.sh
+        run: MODE=both scripts/b2bua_answer_fail_test.sh
 
   # An answered call has to be able to end on siphon's own clock. `timeout=`
   # bounds the ring and stops mattering at the 200 OK, so before max_duration an
@@ -3368,25 +3454,22 @@ jobs:
   sipp-b2bua-max-duration:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/bundle-python
 
       - name: Install SIPp
         run: sudo apt-get update && sudo apt-get install -y sip-tester
 
       - name: Build siphon
-        run: PYO3_PYTHON=python3.14 cargo build --bin siphon
+        run: cargo build --bin siphon
 
       - name: A call must be cut at its maximum duration, and only then
-        run: PYO3_PYTHON=python3.14 scripts/b2bua_max_duration_test.sh
+        run: scripts/b2bua_max_duration_test.sh
 
   # A script has to see a bridged call's hold before siphon relays it, and be
   # able to answer it itself. Deterministic: the caller's hold is answered by
@@ -3396,53 +3479,54 @@ jobs:
   sipp-b2bua-reoffer:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/bundle-python
 
       - name: Install SIPp
         run: sudo apt-get update && sudo apt-get install -y sip-tester
 
       - name: Build siphon
-        run: PYO3_PYTHON=python3.14 cargo build --bin siphon
+        run: cargo build --bin siphon
 
       - name: A hold the script answers, a resume it relays
-        run: PYO3_PYTHON=python3.14 scripts/b2bua_reoffer_test.sh
+        run: scripts/b2bua_reoffer_test.sh
 
   # ── Fuzz testing (nightly) ─────────────────────────────────────────────
   fuzz:
     runs-on: ubuntu-24.04
     needs: rust-tests
+    # cargo-fuzz defaults to one codegen unit with debug info, which puts the
+    # whole siphon-sip crate through LLVM as one module: rustc peaked at ~17 GB,
+    # over the runner's 16 GB, and the runner was shut down mid-compile. 16
+    # units without debug info peak at ~12.6 GB and build in about half the time.
+    # -Cdebuginfo=0 goes through the bundle action, which owns RUSTFLAGS.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: ./.github/actions/bundle-python
         with:
-          python-version: "3.14-dev"
-
-      - uses: dtolnay/rust-toolchain@nightly
-
-      - uses: Swatinem/rust-cache@v2
+          extra-rustflags: -Cdebuginfo=0
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
 
       - name: Run fuzz target — SIP parser (60s)
-        run: PYO3_PYTHON=python3.14 cargo +nightly fuzz run sip_parser_fuzz -- -max_total_time=60
+        run: cargo +nightly fuzz run --codegen-units 16 sip_parser_fuzz -- -max_total_time=60
 
       - name: Run fuzz target — stream framing (60s)
-        run: PYO3_PYTHON=python3.14 cargo +nightly fuzz run stream_framing_fuzz -- -max_total_time=60
+        run: cargo +nightly fuzz run --codegen-units 16 stream_framing_fuzz -- -max_total_time=60
 
       - name: Run fuzz target — framer/parser agreement (60s)
-        run: PYO3_PYTHON=python3.14 cargo +nightly fuzz run framing_parser_agreement_fuzz -- -max_total_time=60
+        run: cargo +nightly fuzz run --codegen-units 16 framing_parser_agreement_fuzz -- -max_total_time=60
 
   # ── SIPp IPsec VoLTE test (self-hosted) ────────────────────────────────
   # IPsec XFRM SA installation needs CAP_NET_ADMIN, which GitHub-hosted runners
@@ -3480,7 +3564,7 @@ jobs:
       group: ipsec-runner-${{ github.repository }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The ipsec runner is self-hosted and persistent — a stale container from
       # a previous run (started with an older image/config, e.g. before the
@@ -3524,7 +3608,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sipp-ipsec-logs
           path: |
@@ -3556,29 +3640,26 @@ jobs:
       group: ipsec-runner-${{ github.repository }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Python 3.14 (free-threaded)
-        uses: deadsnakes/action@v3.2.0
-        with:
-          python-version: "3.14-dev"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/bundle-python
 
       # Build the test binary WITH network, OUTSIDE the namespace, so the
       # network-isolated `unshare -n` run below never needs to fetch or compile.
       - name: Build the firewall live tests
-        run: "PYO3_PYTHON=python3.14 cargo test --lib --no-run firewall::"
+        run: "cargo test --lib --no-run firewall::"
 
       # Every ignored firewall test: the netlink roundtrip, and the allow set
       # recovering from an operator reloading the table that holds it. One
       # thread, because both read back the one namespace's ruleset.
       - name: nftables live-kernel tests (isolated user+net namespace)
-        run: "unshare -rn env PYO3_PYTHON=python3.14 cargo test --lib firewall:: -- --ignored --nocapture --test-threads=1"
+        run: "unshare -rn cargo test --lib firewall:: -- --ignored --nocapture --test-threads=1"
 
       # Same lib test binary, same kind of throwaway namespace: real XFRM states
       # for the SPI allocator, proving a full partition never replaces a live SA.
       - name: XFRM SPI allocation live-kernel test (isolated user+net namespace)
-        run: "unshare -rn env PYO3_PYTHON=python3.14 cargo test --lib ipsec::spi_reuse_tests -- --ignored --nocapture --test-threads=1"
+        run: "unshare -rn cargo test --lib ipsec::spi_reuse_tests -- --ignored --nocapture --test-threads=1"

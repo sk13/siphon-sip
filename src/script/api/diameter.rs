@@ -59,10 +59,11 @@ use pyo3::types::{PyBytes, PyDict};
 use tracing::warn;
 
 use super::diameter_kwargs::encode_kwarg_avps;
+use super::diameter_rx::RxAarRequest;
 use crate::config::DiameterApplication;
 use crate::diameter::codec::{
-    encode_avp_u32, encode_avp_utf8, encode_diameter_message, encode_vendor_specific_app_id,
-    FLAG_PROXIABLE, FLAG_REQUEST,
+    encode_application_identity, encode_avp_utf8, encode_diameter_message, FLAG_PROXIABLE,
+    FLAG_REQUEST,
 };
 use crate::diameter::cx::octet_string_as_utf8;
 use crate::diameter::dictionary::{self, avp};
@@ -274,7 +275,7 @@ pub(super) fn parse_media_components(
 /// Accepts an IPv6 string ("2001:db8::1") or raw bytes (the
 /// Framed-IPv6-Prefix AVP carries a length-prefixed octet string per
 /// RFC 3162 §2.3; if the caller passes raw bytes, trust them verbatim).
-fn extract_ipv6_prefix(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+pub(super) fn extract_ipv6_prefix(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(raw) = obj.extract::<Vec<u8>>() {
         return Ok(raw);
     }
@@ -297,7 +298,7 @@ fn extract_ipv6_prefix(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 
 /// Accepts ``(data, type)`` where ``type`` is an int (RFC 4006 §8.47) or
 /// a string alias.
-fn extract_subscription_id(obj: &Bound<'_, PyAny>) -> PyResult<(String, u32)> {
+pub(super) fn extract_subscription_id(obj: &Bound<'_, PyAny>) -> PyResult<(String, u32)> {
     let tuple: (String, Bound<'_, PyAny>) = obj.extract().map_err(|_| {
         pyo3::exceptions::PyTypeError::new_err("subscription_id must be (data: str, type: int|str)")
     })?;
@@ -322,118 +323,6 @@ fn extract_subscription_id(obj: &Bound<'_, PyAny>) -> PyResult<(String, u32)> {
         }
     };
     Ok((data, type_num))
-}
-
-/// `rx_aar`'s Python arguments, parsed and owned so the borrowed
-/// [`crate::diameter::rx::RxSessionRequest`] for the shared encoder can outlive them.
-struct RxAarRequest {
-    session_id: Option<String>,
-    af_application_id: String,
-    media_components: Vec<crate::diameter::rx::MediaComponent>,
-    specific_actions: Vec<crate::diameter::rx::SpecificAction>,
-    framed_ip: Option<[u8; 4]>,
-    framed_ipv6: Option<Vec<u8>>,
-    subscription_id: Option<(String, u32)>,
-    service_urn: Option<String>,
-}
-
-impl RxAarRequest {
-    /// Validates in the order `rx_aar` always has, so a bad call raises what it did.
-    ///
-    /// **Awaitable** — returns a coroutine, so `await` it. The request runs on
-    /// tokio rather than on the calling thread, which for an `async def` handler
-    /// is the asyncio driver its whole loop shares.
-    fn parse(
-        session_id: Option<&str>,
-        framed_ip: Option<&str>,
-        framed_ipv6: Option<&Bound<'_, PyAny>>,
-        media_components: Option<&Bound<'_, PyAny>>,
-        af_application_id: &str,
-        subscription_id: Option<&Bound<'_, PyAny>>,
-        specific_actions: Option<&Bound<'_, PyAny>>,
-        service_urn: Option<&str>,
-    ) -> PyResult<Self> {
-        let media_components = media_components.map(parse_media_components).transpose()?;
-        let framed_ipv6 = framed_ipv6.map(extract_ipv6_prefix).transpose()?;
-        let subscription_id = subscription_id.map(extract_subscription_id).transpose()?;
-        let framed_ip = framed_ip
-            .map(|ip| {
-                ip.parse::<std::net::Ipv4Addr>()
-                    .map(|addr| addr.octets())
-                    .map_err(|_| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "framed_ip is not a valid IPv4 address: {ip}"
-                        ))
-                    })
-            })
-            .transpose()?;
-        let specific_actions = specific_actions.map(parse_specific_actions).transpose()?;
-        let service_urn = service_urn
-            .map(|urn| {
-                crate::diameter::rx::service_urn_value(urn)
-                    .map(str::to_string)
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "service_urn names no service: {urn:?}"
-                        ))
-                    })
-            })
-            .transpose()?;
-        Ok(Self {
-            session_id: session_id.map(String::from),
-            af_application_id: af_application_id.to_string(),
-            media_components: media_components.unwrap_or_default(),
-            specific_actions: specific_actions.unwrap_or_default(),
-            framed_ip,
-            framed_ipv6,
-            subscription_id,
-            service_urn,
-        })
-    }
-
-    fn params(&self) -> crate::diameter::rx::RxSessionRequest<'_> {
-        use crate::diameter::rx::RxRequestType::{InitialRequest, UpdateRequest};
-        crate::diameter::rx::RxSessionRequest {
-            session_id: self.session_id.as_deref(),
-            af_application_id: self.af_application_id.as_bytes(),
-            media_components: &self.media_components,
-            specific_actions: &self.specific_actions,
-            // A reused Session-Id modifies an existing Rx session.
-            rx_request_type: self
-                .session_id
-                .as_ref()
-                .map_or(InitialRequest, |_| UpdateRequest),
-            framed_ip: self.framed_ip.as_ref().map(|octets| octets.as_slice()),
-            framed_ipv6: self.framed_ipv6.as_deref(),
-            subscription_id: self
-                .subscription_id
-                .as_ref()
-                .map(|(data, kind)| (data.as_str(), *kind)),
-            service_urn: self.service_urn.as_deref(),
-        }
-    }
-}
-
-/// `specific_actions` → Specific-Action values: `TypeError` unless a sequence of
-/// int, `ValueError` naming the first value TS 29.214 §5.3.13 does not define.
-fn parse_specific_actions(
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<Vec<crate::diameter::rx::SpecificAction>> {
-    let values: Vec<i64> = obj.extract()?;
-    values
-        .into_iter()
-        .map(|value| {
-            u32::try_from(value)
-                .ok()
-                .and_then(|value| crate::diameter::rx::SpecificAction::try_from(value).ok())
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyValueError::new_err(format!(
-                        "specific_actions: {value} is not a Specific-Action value \
-                         TS 29.214 §5.3.13 defines (1-4, 6-21)"
-                    ))
-                })
-        })
-        .collect()
 }
 
 /// Shell-style glob matcher supporting `*` (any run) and `?` (one char).
@@ -519,11 +408,17 @@ fn validate_request_filter(filter: &str) -> PyResult<()> {
         Some((app, commands)) => (Some(app.trim()), commands),
         None => (None, filter),
     };
+    // The application a command abbreviation is read in: SNR is Sh's on its
+    // own and Sy's behind "Sy:".
+    let mut application_id = 0;
     if let Some(app) = app {
-        if dictionary::app_id_by_name(app).is_none() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown Diameter application in on_request filter: {app:?}"
-            )));
+        match dictionary::app_id_by_name(app) {
+            Some((_, id)) => application_id = id,
+            None => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown Diameter application in on_request filter: {app:?}"
+                )))
+            }
         }
     }
     let mut saw_command = false;
@@ -533,7 +428,7 @@ fn validate_request_filter(filter: &str) -> PyResult<()> {
             continue;
         }
         saw_command = true;
-        if dictionary::command_code_by_name(command).is_none() {
+        if dictionary::command_code_in_application(application_id, command).is_none() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "unknown Diameter command in on_request filter: {command:?}"
             )));
@@ -1800,6 +1695,22 @@ impl PyDiameter {
     ///         29.214 §4.4.1). The AVP holds the URN without its
     ///         ``urn:service:`` (§5.3.23), so ``"sos"`` is accepted too. A URN
     ///         with nothing after the prefix raises ``ValueError``.
+    ///     mcptt_identifier: MCPTT-Identifier (TS 29.214 §5.3.45), marking
+    ///         an MCPTT session: the Resource-Priority namespace of the call
+    ///         (``"mcpttp"`` or ``"mcpttq"``, RFC 8101), optionally with the
+    ///         service provider's name (§A.13.2). ``None`` or ``""`` sends none.
+    ///     mcvideo_identifier: MCVideo-Identifier (§5.3.45A), the same for an
+    ///         MCVideo session (§A.15.2).
+    ///     reservation_priority: Reservation-Priority of the AF session, an
+    ///         int from 0 (DEFAULT, lowest) to 15 (highest): the priority
+    ///         value of the Resource-Priority header (ETSI TS 183 017 §7.3.9).
+    ///         ``None`` sends none, which the PCRF reads as 0. ``ValueError``
+    ///         outside 0..15, ``TypeError`` for anything but an int.
+    ///
+    /// The three are accepted on a modification too (``session_id`` set), which
+    /// is how a priority change reaches the PCRF (§4.4.2). An initial AAR with
+    /// an identifier also names the MCPTT / MCVideo feature in
+    /// Supported-Features (§5.4.1).
     ///
     /// Returns:
     ///     Dict with ``result_code`` (int) and ``session_id`` (str),
@@ -1817,6 +1728,9 @@ impl PyDiameter {
         subscription_id=None,
         specific_actions=None,
         service_urn=None,
+        mcptt_identifier=None,
+        mcvideo_identifier=None,
+        reservation_priority=None,
     ))]
     fn rx_aar<'py>(
         &self,
@@ -1829,6 +1743,9 @@ impl PyDiameter {
         subscription_id: Option<&Bound<'py, PyAny>>,
         specific_actions: Option<&Bound<'py, PyAny>>,
         service_urn: Option<&str>,
+        mcptt_identifier: Option<&str>,
+        mcvideo_identifier: Option<&str>,
+        reservation_priority: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = match self
             .manager
@@ -1853,6 +1770,11 @@ impl PyDiameter {
             subscription_id,
             specific_actions,
             service_urn,
+        )?
+        .with_mission_critical(
+            mcptt_identifier,
+            mcvideo_identifier,
+            reservation_priority,
         )?;
 
         crate::script::awaitable(python, async move {
@@ -2851,16 +2773,17 @@ impl PyDiameter {
         timeout_ms: u64,
         avps: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let command_code = dictionary::command_code_by_name(command).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown Diameter command name: {command}"
-            ))
-        })?;
         let (app_vendor, app_id) = dictionary::app_id_by_name(application).ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!(
                 "unknown Diameter application name: {application}"
             ))
         })?;
+        let command_code =
+            dictionary::command_code_in_application(app_id, command).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown Diameter command name: {command}"
+                ))
+            })?;
 
         let client = match peer {
             Some(name) => self.manager.client(name),
@@ -2894,8 +2817,7 @@ impl PyDiameter {
         if let Some(dest_host) = &config.destination_host {
             avp_bytes.extend_from_slice(&encode_avp_utf8(avp::DESTINATION_HOST, dest_host));
         }
-        avp_bytes.extend_from_slice(&encode_avp_u32(avp::AUTH_SESSION_STATE, 1));
-        avp_bytes.extend_from_slice(&encode_vendor_specific_app_id(app_vendor, app_id));
+        avp_bytes.extend_from_slice(&encode_application_identity(app_vendor, app_id));
 
         // Reserved kwargs siphon consumes itself never travel on the wire.
         avp_bytes.extend_from_slice(&encode_kwarg_avps(
@@ -4579,6 +4501,9 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
                 )
                 .unwrap();
             assert!(resolve(python, result).is_none());
@@ -4654,6 +4579,9 @@ mod tests {
                         None,
                         Some(actions.as_any()),
                         None,
+                        None,
+                        None,
+                        None,
                     )
                     .unwrap_err();
                 assert!(
@@ -4679,6 +4607,9 @@ mod tests {
                         None,
                         Some(bad),
                         None,
+                        None,
+                        None,
+                        None,
                     )
                     .unwrap_err();
                 assert!(
@@ -4697,6 +4628,9 @@ mod tests {
                     "IMS Services",
                     None,
                     Some(huge.as_any()),
+                    None,
+                    None,
+                    None,
                     None,
                 )
                 .unwrap_err();
@@ -4868,6 +4802,19 @@ mod tests {
         .unwrap()
     }
 
+    /// The same AAR for a mission critical session: MCPTT-Identifier,
+    /// MCVideo-Identifier and a Reservation-Priority of 15.
+    fn mission_critical_rx_aar_request(
+        python: Python<'_>,
+        components: &Bound<'_, PyAny>,
+        specific_actions: &[i64],
+    ) -> RxAarRequest {
+        let priority = 15i64.into_pyobject(python).unwrap();
+        rx_aar_request_with(python, components, specific_actions)
+            .with_mission_critical(Some("mcpttp"), Some("mcpttq"), Some(priority.as_any()))
+            .unwrap()
+    }
+
     /// Emit a full `rx_aar` AAR as hex for [`scripts/validate_rx_aar.sh`] to
     /// feed to tshark.
     ///
@@ -4907,7 +4854,7 @@ mod tests {
         );
         let wire = pyo3::Python::attach(|python| {
             let components = qos_media_components(python, offer, answer);
-            let request = rx_aar_request_with(python, &components, &[6, 7, 9]);
+            let request = mission_critical_rx_aar_request(python, &components, &[6, 7, 9]);
             rx_aar_wire(&request, Some("pcrf1.ims.mnc001.mcc001.3gppnetwork.org"))
         });
 
@@ -5375,6 +5322,166 @@ mod tests {
     // -----------------------------------------------------------------
     // Generic API surface — send_request / on_command
     // -----------------------------------------------------------------
+
+    #[test]
+    fn on_request_accepts_the_sy_qualified_filters() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|python| {
+            for filter in [
+                "sy:SLR",
+                "sy:SNR",
+                "sy:STR",
+                "Sy:SLR|SNR|STR",
+                " SY : Spending-Status-Notification ",
+                "Sy:Spending-Limit",
+            ] {
+                validate_request_filter(filter)
+                    .unwrap_or_else(|error| panic!("{filter:?} must validate: {error}"));
+                let argument = pyo3::types::PyString::new(python, filter).into_any();
+                let decorator = PyDiameter::on_request(python, Some(argument))
+                    .unwrap_or_else(|error| panic!("{filter:?} must be accepted: {error}"));
+                assert!(decorator.is_callable(), "{filter}");
+            }
+            // A bare SNR is still Sh's, and "Sy" does not turn a typo into a command.
+            validate_request_filter("SNR").unwrap();
+            assert!(validate_request_filter("sy:Subscribe-Pizza").is_err());
+        });
+    }
+
+    /// What `send_request` hands back for an SLA an OCS sends: the dict keyed
+    /// by snake_case AVP name, the two reports a list, each report's pending
+    /// information a dict, its Time as Unix seconds.
+    #[test]
+    fn a_send_request_answer_decodes_the_grouped_policy_counters() {
+        use crate::diameter::sy_test_vectors::SLA_REPORT;
+        let mut wire = vec![
+            0x01, 0, 0, 0, 0x40, 0x80, 0x00, 0x1b, 0x01, 0x00, 0x00, 0x56,
+        ];
+        wire.extend_from_slice(&[0, 0, 0, 5, 0, 0, 0, 6]);
+        wire.extend_from_slice(&crate::diameter::codec::hex::decode(SLA_REPORT).unwrap());
+        let length = (wire.len() as u32).to_be_bytes();
+        wire[1..4].copy_from_slice(&length[1..]);
+        let message = crate::diameter::codec::decode_diameter(&wire).unwrap();
+        assert_eq!(message.application_id, dictionary::SY_APP_ID);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|python| {
+            let answer = decode_avps_to_pydict(python, &message.avps).unwrap();
+            fn get<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Bound<'py, PyAny> {
+                dict.get_item(key)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{key} missing in {dict:?}"))
+            }
+            assert_eq!(
+                get(&answer, "session_id").extract::<String>().unwrap(),
+                "pcrf.epc.mnc001.mcc001.3gppnetwork.org;5;5"
+            );
+            assert_eq!(get(&answer, "result_code").extract::<u32>().unwrap(), 2001);
+            let reports = get(&answer, "policy_counter_status_report");
+            let reports = reports.cast::<pyo3::types::PyList>().unwrap();
+            assert_eq!(reports.len(), 2);
+            let gold = reports.get_item(0).unwrap();
+            let gold = gold.cast::<PyDict>().unwrap();
+            assert_eq!(
+                get(gold, "policy_counter_identifier")
+                    .extract::<String>()
+                    .unwrap(),
+                "gold"
+            );
+            assert_eq!(
+                get(gold, "policy_counter_status")
+                    .extract::<String>()
+                    .unwrap(),
+                "EXHAUSTED"
+            );
+            let pending = get(gold, "pending_policy_counter_information");
+            let pending = pending.cast::<PyDict>().unwrap();
+            assert_eq!(
+                get(pending, "policy_counter_status")
+                    .extract::<String>()
+                    .unwrap(),
+                "VALID"
+            );
+            assert_eq!(
+                get(pending, "pending_policy_counter_change_time")
+                    .extract::<u32>()
+                    .unwrap(),
+                1_700_000_000
+            );
+            let silver = reports.get_item(1).unwrap();
+            let silver = silver.cast::<PyDict>().unwrap();
+            assert_eq!(
+                get(silver, "policy_counter_identifier")
+                    .extract::<String>()
+                    .unwrap(),
+                "silver"
+            );
+            assert!(silver
+                .get_item("pending_policy_counter_information")
+                .unwrap()
+                .is_none());
+        });
+    }
+
+    /// The SLR `send_request` puts on the wire towards a peer: Sy's
+    /// application id in the header and `Auth-Application-Id`, and none of the
+    /// Auth-Session-State and Vendor-Specific-Application-Id the other
+    /// applications are sent with (TS 29.219 clauses 5.2 and 5.6.2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_request_sends_an_sy_slr_with_its_own_envelope() {
+        use crate::diameter::cx_test_support::mock_hss_client;
+        pyo3::Python::initialize();
+        let (client, captured) = mock_hss_client().await;
+        let manager = Arc::new(DiameterManager::new());
+        manager.register("ocs".to_string(), client);
+        let diameter = PyDiameter::new(manager);
+        tokio::task::spawn_blocking(move || {
+            pyo3::Python::attach(|python| {
+                let diameter = Py::new(python, diameter).unwrap();
+                let helper = pyo3::types::PyModule::from_code(
+                    python,
+                    c"import asyncio\ndef call(diameter, command, application):\n    async def run():\n        return await diameter.send_request(command, application, peer='ocs', sl_request_type=0, policy_counter_identifier='gold')\n    return asyncio.run(run())\n",
+                    c"_sy_test_helper.py",
+                    c"_sy_test_helper",
+                )
+                .unwrap();
+                let answer = helper
+                    .getattr("call")
+                    .unwrap()
+                    .call1((diameter, "SLR", "Sy"))
+                    .unwrap();
+                let code: u32 = answer.get_item("result_code").unwrap().extract().unwrap();
+                assert_eq!(code, 2001);
+            });
+        })
+        .await
+        .unwrap();
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let slr = &requests[0];
+        assert_eq!(slr["Auth-Application-Id"], 16_777_302);
+        assert_eq!(slr["SL-Request-Type"], 0);
+        assert_eq!(slr["Policy-Counter-Identifier"], "gold");
+        assert!(slr.get("Session-Id").is_some());
+        assert!(slr.get("Auth-Session-State").is_none(), "{slr}");
+        assert!(slr.get("Vendor-Specific-Application-Id").is_none(), "{slr}");
+    }
+
+    #[test]
+    fn send_request_accepts_the_sy_commands_by_name() {
+        // With no peer connected the call resolves to None, which it only
+        // reaches once the command and application names have both resolved.
+        pyo3::Python::initialize();
+        let manager = Arc::new(DiameterManager::new());
+        let py_diameter = PyDiameter::new(manager);
+        pyo3::Python::attach(|python| {
+            for command in ["SLR", "Spending-Limit-Request", "SNR", "STR"] {
+                let result = py_diameter
+                    .send_request(python, command, "Sy", None, 10_000, None)
+                    .unwrap();
+                assert!(resolve(python, result).is_none(), "{command}");
+            }
+        });
+    }
 
     #[test]
     fn on_request_accepts_a_gx_qualified_filter() {

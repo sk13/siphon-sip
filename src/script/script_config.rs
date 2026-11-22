@@ -13,7 +13,7 @@
 //! the last good snapshot keeps serving and the failure is logged.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::config::yaml::{Mapping, Value};
@@ -383,6 +383,27 @@ impl ScriptConfigStore {
         info!(path = %path.display(), "script_config reloaded");
         ReloadOutcome::Reloaded
     }
+}
+
+/// The store behind the script's `config` namespace, once the server has
+/// built it.
+static INSTALLED: OnceLock<Arc<ScriptConfigStore>> = OnceLock::new();
+
+/// Record `store` as the one the script's `config` namespace reads. The
+/// first call stands.
+pub(crate) fn install(store: Arc<ScriptConfigStore>) {
+    let _ = INSTALLED.set(store);
+}
+
+/// The `script_config` document being served right now, for Rust code in the
+/// same process: a snapshot of the one store the script's `config` namespace
+/// reads, so a call here and a `config.get` between the same two reloads see
+/// the same document. Read it with [`lookup`]. Taking it does not lock. A
+/// snapshot does not follow a later reload: hold it for as long as one
+/// decision needs a consistent document and take a new one for the next.
+/// None before the server has built the store.
+pub fn current() -> Option<Arc<Value>> {
+    INSTALLED.get().map(|store| store.snapshot())
 }
 
 /// How often the watcher checks that the store it serves still exists.
@@ -931,11 +952,13 @@ mod tests {
         std::fs::write(&path, first).unwrap();
         let store = Arc::new(ScriptConfigStore::from_file(&path).unwrap());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let readers: Vec<_> = (0..8)
             .map(|_| {
                 let store = Arc::clone(&store);
                 let stop = Arc::clone(&stop);
+                let reading = Arc::clone(&reading);
                 std::thread::spawn(move || {
                     let mut reads = 0u64;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -944,11 +967,22 @@ mod tests {
                         let secondary = lookup(&snapshot, "secondary").unwrap().as_str();
                         assert_eq!(primary, secondary, "a snapshot mixed two documents");
                         reads += 1;
+                        if reads == 1 {
+                            reading.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                     reads
                 })
             })
             .collect();
+        // The writer starts once every reader is reading: the 200 rounds
+        // take milliseconds, and a reader the scheduler has not run yet by
+        // then has seen nothing swap.
+        while reading.load(std::sync::atomic::Ordering::SeqCst) < readers.len()
+            && !readers.iter().any(std::thread::JoinHandle::is_finished)
+        {
+            std::thread::yield_now();
+        }
 
         for round in 0..200 {
             std::fs::write(&path, if round % 2 == 0 { second } else { first }).unwrap();

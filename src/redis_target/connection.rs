@@ -25,6 +25,8 @@ struct State {
     connection: MultiplexedConnection,
     generation: u64,
     last_attempt: Option<tokio::time::Instant>,
+    /// When the last redial failed, for the commands queued behind it.
+    last_failure: Option<tokio::time::Instant>,
 }
 
 /// Clones share the current connection and serialize only reconnect attempts.
@@ -61,6 +63,7 @@ impl RedisConnection {
                 connection,
                 generation: 0,
                 last_attempt: None,
+                last_failure: None,
             })),
         }
     }
@@ -76,9 +79,17 @@ impl RedisConnection {
         if !recoverable(&error) || matches!(*self.source, Source::Fixed) {
             return Err(error);
         }
+        let asked = tokio::time::Instant::now();
         let mut state = self.state.lock().await;
         if state.generation != generation {
             return Ok(state.connection.clone());
+        }
+        // Commands queued behind a redial share its outcome, a failure as much
+        // as a success. Without this each of them redials in turn, a backoff
+        // apart, and a burst against an unreachable server waits out the whole
+        // operation deadline one command at a time.
+        if state.last_failure.is_some_and(|failed| failed >= asked) {
+            return Err(error);
         }
         tracing::warn!(%error, target = ?self.target(), "Redis command failed; rediscovering primary before one retry");
         let delay = state
@@ -87,7 +98,13 @@ impl RedisConnection {
             .unwrap_or(BACKOFF);
         tokio::time::sleep(delay).await;
         state.last_attempt = Some(tokio::time::Instant::now());
-        let connection = open(&self.source).await?;
+        let connection = match open(&self.source).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                state.last_failure = Some(tokio::time::Instant::now());
+                return Err(error);
+            }
+        };
         state.connection = connection.clone();
         state.generation += 1;
         Ok(connection)
@@ -105,12 +122,71 @@ impl RedisConnection {
         result
     }
 }
+/// A view of a [`RedisConnection`] that never sends a command twice.
+///
+/// For commands that are not idempotent (`RPUSH`, a read-and-delete
+/// transaction): when the link fails with the reply outstanding the server may
+/// or may not have run the command, so replaying it can duplicate or lose
+/// data. The failure is returned as it is; the connection is still redialled,
+/// so that the next command finds a working one.
+pub(crate) struct AtMostOnce<'a>(&'a RedisConnection);
+
+impl RedisConnection {
+    pub(crate) fn at_most_once(&self) -> AtMostOnce<'_> {
+        AtMostOnce(self)
+    }
+    async fn redial_after(&self, generation: u64, error: RedisError) -> RedisError {
+        let _ = self.recover(generation, error.clone()).await;
+        error
+    }
+}
+impl ConnectionLike for AtMostOnce<'_> {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        command: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, Value> {
+        Box::pin(bounded(async move {
+            let (generation, mut connection) = self.0.snapshot().await;
+            match connection
+                .req_packed_command(command)
+                .await
+                .and_then(Value::extract_error)
+            {
+                Ok(value) => Ok(value),
+                Err(error) => Err(self.0.redial_after(generation, error).await),
+            }
+        }))
+    }
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<Value>> {
+        Box::pin(bounded(async move {
+            let (generation, mut connection) = self.0.snapshot().await;
+            match connection
+                .req_packed_commands(pipeline, offset, count)
+                .await
+                .and_then(|values| values.into_iter().map(Value::extract_error).collect())
+            {
+                Ok(values) => Ok(values),
+                Err(error) => Err(self.0.redial_after(generation, error).await),
+            }
+        }))
+    }
+    fn get_db(&self) -> i64 {
+        self.0.db
+    }
+}
 impl From<MultiplexedConnection> for RedisConnection {
     fn from(connection: MultiplexedConnection) -> Self {
         Self::new(Source::Fixed, connection)
     }
 }
-fn recoverable(error: &RedisError) -> bool {
+/// Whether `error` says the link or the primary is gone, as opposed to the
+/// server refusing one command.
+pub(crate) fn recoverable(error: &RedisError) -> bool {
     error.is_io_error()
         || error.is_connection_refusal()
         || error.is_connection_dropped()
@@ -122,7 +198,40 @@ fn recoverable(error: &RedisError) -> bool {
                 .any(|(_, error)| matches!(error.code(), "READONLY" | "MASTERDOWN"))
         })
 }
-async fn open(source: &Source) -> RedisResult<MultiplexedConnection> {
+fn invalid(message: String) -> RedisError {
+    RedisError::from((redis::ErrorKind::InvalidClientConfig, "Redis TLS", message))
+}
+/// The CA bundle of a target, read again at every connect so that a replaced
+/// file is picked up. One that cannot be used fails the connect: verifying
+/// against anything else would not be what the configuration asked for.
+async fn certificates(ca_file: Option<String>) -> RedisResult<Option<redis::TlsCertificates>> {
+    let Some(path) = ca_file else {
+        return Ok(None);
+    };
+    let root_cert = tokio::task::spawn_blocking(move || super::load_ca(&path))
+        .await
+        .map_err(|error| invalid(format!("reading the CA bundle: {error}")))?
+        .map_err(invalid)?;
+    Ok(Some(redis::TlsCertificates {
+        client_tls: None,
+        root_cert: Some(root_cert),
+    }))
+}
+/// rustls takes its provider from the process, and panics without one when
+/// more than one is compiled in. The server installs it at start; a library
+/// user or a test that connects first gets the same one here.
+fn ensure_crypto_provider() {
+    use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
+    if CryptoProvider::get_default().is_none() {
+        let _ = ring::default_provider().install_default();
+    }
+}
+// Boxed: with the TLS streams inside, this future is deep enough that
+// embedding it in every caller's future overflows the compiler's layout depth.
+fn open(source: &Source) -> redis::RedisFuture<'_, MultiplexedConnection> {
+    Box::pin(open_unboxed(source))
+}
+async fn open_unboxed(source: &Source) -> RedisResult<MultiplexedConnection> {
     let attempt = async {
         let client = match source {
             #[cfg(test)]
@@ -139,42 +248,63 @@ async fn open(source: &Source) -> RedisResult<MultiplexedConnection> {
                     "connection has no discovery target",
                 )))
             }
-            Source::Target(RedisTarget::Url(url)) => redis::Client::open(url.as_str())?,
+            Source::Target(RedisTarget::Url(url)) => {
+                ensure_crypto_provider();
+                let (url, ca_file) = super::split_ca_file(url).map_err(invalid)?;
+                match certificates(ca_file).await? {
+                    Some(certificates) => redis::Client::build_with_tls(url, certificates)?,
+                    None => redis::Client::open(url)?,
+                }
+            }
             Source::Target(RedisTarget::Sentinel(config)) => {
                 use redis::{
-                    sentinel::{Sentinel, SentinelNodeConnectionInfo},
-                    IntoConnectionInfo, RedisConnectionInfo,
+                    sentinel::{SentinelClientBuilder, SentinelServerType},
+                    IntoConnectionInfo, TlsMode,
+                };
+                ensure_crypto_provider();
+                // One CA for the sentinels and for the data nodes they name.
+                let (scheme, certificates) = match &config.tls {
+                    Some(tls) => ("rediss", certificates(tls.ca_file.clone()).await?),
+                    None => ("redis", None),
                 };
                 let addresses = config
                     .addresses
                     .iter()
                     .map(|address| {
-                        let info = format!("redis://{address}").into_connection_info()?;
-                        let settings = match &config.sentinel_password {
-                            Some(password) => RedisConnectionInfo::default().set_password(password),
-                            None => RedisConnectionInfo::default(),
-                        };
-                        Ok(info.set_redis_settings(settings))
+                        let info = format!("{scheme}://{address}").into_connection_info()?;
+                        Ok(info.addr().clone())
                     })
                     .collect::<RedisResult<Vec<_>>>()?;
-                let mut settings = RedisConnectionInfo::default().set_db(i64::from(config.db));
-                if let Some(password) = &config.password {
-                    settings = settings.set_password(password);
-                }
-                let node =
-                    SentinelNodeConnectionInfo::default().set_redis_connection_info(settings);
                 let mut last_error = RedisError::from((
                     redis::ErrorKind::MasterNameNotFoundBySentinel,
                     "no Sentinel provided a reachable primary",
                 ));
                 let mut discovered = None;
                 for address in addresses {
-                    let mut sentinel = Sentinel::build(vec![address])?;
-                    match tokio::time::timeout(
-                        RESPONSE_TIMEOUT,
-                        sentinel.async_master_for(&config.master, Some(&node)),
-                    )
-                    .await
+                    let mut builder = SentinelClientBuilder::new(
+                        [address],
+                        &config.master,
+                        SentinelServerType::Master,
+                    )?
+                    .set_client_to_redis_db(i64::from(config.db));
+                    if let Some(password) = &config.password {
+                        builder = builder.set_client_to_redis_password(password);
+                    }
+                    if let Some(password) = &config.sentinel_password {
+                        builder = builder.set_client_to_sentinel_password(password);
+                    }
+                    if config.tls.is_some() {
+                        builder = builder
+                            .set_client_to_redis_tls_mode(TlsMode::Secure)
+                            .set_client_to_sentinel_tls_mode(TlsMode::Secure);
+                    }
+                    if let Some(certificates) = &certificates {
+                        builder = builder
+                            .set_client_to_redis_certificates(certificates.clone())
+                            .set_client_to_sentinel_certificates(certificates.clone());
+                    }
+                    let mut sentinel = builder.build()?;
+                    match tokio::time::timeout(RESPONSE_TIMEOUT, sentinel.async_get_client()).await
                     {
                         Ok(Ok(client)) => {
                             discovered = Some(client);
@@ -296,6 +426,10 @@ impl ConnectionLike for RedisConnection {
 }
 
 #[cfg(test)]
+#[path = "tls_tests.rs"]
+mod tls_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -372,6 +506,40 @@ mod tests {
         }
     }
 
+    /// Answers each command on `stream` with `+OK`, a SET with `reply`, until
+    /// the peer closes or `reply` is empty.
+    pub(super) async fn serve(
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        reply: &'static str,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
+            let mut arguments = Vec::new();
+            for _ in 0..count {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                let length: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                let mut value = vec![0; length + 2];
+                stream.read_exact(&mut value).await.unwrap();
+                arguments.push(String::from_utf8(value[..length].to_vec()).unwrap());
+            }
+            let response = if arguments[0] == "SET" {
+                reply
+            } else {
+                "+OK\r\n"
+            };
+            if response.is_empty() || stream.write_all(response.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    }
+
     // Real redis protocol over in-memory Tokio streams: deterministic failure
     // tests require neither ports nor external processes.
     async fn mock_connection(
@@ -381,35 +549,8 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let (client, server) = tokio::io::duplex(4096);
-        let server = tokio::spawn(async move {
-            let mut stream = BufReader::new(server);
-            loop {
-                let mut line = String::new();
-                if stream.read_line(&mut line).await.unwrap() == 0 {
-                    break;
-                }
-                let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
-                let mut arguments = Vec::new();
-                for _ in 0..count {
-                    line.clear();
-                    stream.read_line(&mut line).await.unwrap();
-                    let length: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
-                    let mut value = vec![0; length + 2];
-                    stream.read_exact(&mut value).await.unwrap();
-                    arguments.push(String::from_utf8(value[..length].to_vec()).unwrap());
-                }
-                let response = if arguments[0] == "SET" {
-                    reply
-                } else {
-                    "+OK\r\n"
-                };
-                if response.is_empty() || stream.write_all(response.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let server = tokio::spawn(serve(server, reply));
         let (connection, driver) = MultiplexedConnection::new_with_config(
             &redis::RedisConnectionInfo::default(),
             client,
@@ -450,6 +591,90 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        }
+    }
+
+    /// Commands that fail together against an unreachable server cost one
+    /// redial between them, not one each, a backoff apart.
+    #[tokio::test]
+    async fn commands_queued_behind_a_failed_redial_share_its_failure() {
+        use redis::AsyncCommands;
+        let (old, old_driver, old_server) = mock_connection("").await;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connection = RedisConnection::new(
+            Source::Test {
+                next: Arc::new(tokio::sync::Mutex::new(None)),
+                attempts: attempts.clone(),
+            },
+            old,
+        );
+        let started = std::time::Instant::now();
+        let results = futures_util::future::join_all((0..20).map(|index| {
+            let mut connection = connection.clone();
+            async move {
+                connection
+                    .set::<_, _, ()>(format!("key{index}"), "value")
+                    .await
+            }
+        }))
+        .await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // The next command, issued after that failure, redials for itself.
+        let mut later = connection.clone();
+        assert!(later.set::<_, _, ()>("key", "value").await.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(later);
+        drop(connection);
+        for task in [old_driver, old_server] {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// The at-most-once view returns the failure of a dropped command without
+    /// replaying it, and leaves a redialled connection for the next command.
+    #[tokio::test]
+    async fn at_most_once_does_not_replay_and_still_redials() {
+        use redis::AsyncCommands;
+        for pipeline in [false, true] {
+            let (old, old_driver, old_server) = mock_connection("").await;
+            let (new, new_driver, new_server) = mock_connection("+OK\r\n").await;
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut connection = RedisConnection::new(
+                Source::Test {
+                    next: Arc::new(tokio::sync::Mutex::new(Some(new))),
+                    attempts: attempts.clone(),
+                },
+                old,
+            );
+            let result = if pipeline {
+                redis::pipe()
+                    .set("key", "value")
+                    .ignore()
+                    .query_async::<()>(&mut connection.at_most_once())
+                    .await
+            } else {
+                connection
+                    .at_most_once()
+                    .set::<_, _, ()>("key", "value")
+                    .await
+            };
+            assert!(result.is_err(), "the dropped command is not replayed");
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            connection.set::<_, _, ()>("key", "value").await.unwrap();
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            drop(connection);
+            for task in [old_driver, old_server, new_driver, new_server] {
+                tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
         }
     }
 

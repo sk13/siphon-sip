@@ -2001,6 +2001,7 @@ pub(crate) mod tests {
         pub(crate) sender: Arc<UacSender>,
         pub(crate) udp: flume::Receiver<crate::transport::OutboundMessage>,
         pub(crate) tcp: flume::Receiver<crate::transport::OutboundMessage>,
+        pub(crate) tls: flume::Receiver<crate::transport::OutboundMessage>,
         _other: Vec<flume::Receiver<crate::transport::OutboundMessage>>,
     }
 
@@ -2048,7 +2049,8 @@ pub(crate) mod tests {
             sender: Arc::new(sender),
             udp: udp_rx,
             tcp: tcp_rx,
-            _other: vec![tls_rx, ws_rx, wss_rx, sctp_rx],
+            tls: tls_rx,
+            _other: vec![ws_rx, wss_rx, sctp_rx],
         }
     }
 

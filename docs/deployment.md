@@ -248,7 +248,16 @@ admin:
   mid-drain would make the orchestrator kill the node before it finished draining.
 - **Readiness:** `GET http://<node>:9091/admin/ready` → `200` normally, **`503`
   while draining** (after `SIGTERM`) so a load balancer / Kubernetes pulls the node
-  from rotation before it stops accepting new INVITEs.
+  from rotation before it stops accepting new INVITEs. Also `503` with
+  `{"status": "not_ready", "reason": "cache '<name>': Redis backend unreachable"}`
+  while the Redis of a `cache:` entry marked `required_for_readiness: true`
+  does not answer (see [Cache backend health](#cache-backend-health)). No cache
+  is marked by default, so a node is not affected unless its config says so.
+  The same `503` (`"registrar backend not connected"`) holds while the registrar's
+  Redis or Postgres has not answered since start-up, when
+  `registrar.redis.required_for_readiness` (or `registrar.postgres.`) is `true`.
+  Off by default: the backend is retried every second in the background either
+  way, and `siphon_registrar_backend_up` shows whether the node is durable yet.
 
 #### TLS and `protect_reads`
 
@@ -304,8 +313,11 @@ Scrape `/metrics`. The handful that matter operationally:
 | `siphon_proxy_dialog_sessions` | grows unbounded under flat completed-call load | Dialog state not draining — a leak signature. |
 | `siphon_gateway_source_last_success_timestamp_seconds` | `time() - <gauge> > 3 * refresh_secs`, or the gauge is `0` | The carriers this node routes over are stale — it kept the last set it read, correctly, and nothing else says the controller has been unreachable for hours. `0` means it has *never* been read, so a node that booted against a dead controller has no carriers from the source at all. |
 | `siphon_gateway_source_failures_total` | sustained `rate() > 0` | Reads are failing now. Pair with the timestamp above, which says for how long. |
+| `process_open_fds / process_max_fds` | `> 0.8` | Descriptors running out. Each TCP/TLS/WS client holds one. siphon raises its soft limit to the hard limit at startup, so the ceiling is whatever the container `ulimits nofile` or systemd `LimitNOFILE` hard limit says; a startup `WARN` names a limit below 65536. |
+| `siphon_accept_errors_total{reason="emfile"}` | any `increase() > 0` | A listener ran out of descriptors and is backing off its accepts (5 ms up to 1 s). New clients wait in the backlog until descriptors free up. |
 | `siphon_registrant_source_*` | same pair, same thresholds | Outbound trunk registrations, tracked separately: a node can route over stale carriers with current registrations, or the reverse. |
 | `siphon_presence_subscriptions_removed_total{reason}` | `rate()` jumps with no matching drop in registrations | Subscriptions the notifier dropped because their NOTIFY failed (RFC 6665 §4.2.2): `notify_rejected` for a 481 and the other codes §4.2.2 names, `notify_timeout` for no final response before Timer F or a 408. A burst after a subscriber-side restart is expected (those watchers re-SUBSCRIBE); a steady rate means NOTIFYs are being sent to dialogs the subscribers no longer hold, or not reaching them at all. |
+| `siphon_subscribe_notify_failures_total{code}` | sustained `rate() > 0` for `481` or `timeout` | NOTIFYs of `proxy.subscribe_state` subscriptions that ended without a 2xx, by final status or `timeout` (no final response before Timer F). A 481 and the other codes RFC 6665 §4.2.2 names, a 408 and a timeout also remove the subscription, so each such subscriber costs one failed NOTIFY and a burst after a subscriber-side restart dies out by itself. A steady `timeout` rate means NOTIFYs are not reaching subscribers (a route set or a transport problem); other codes (`401`, `503`) keep the subscription and repeat on every state change until it expires. |
 
 The allocator exposes its own numbers alongside those, and they answer different
 questions — reading only one is how a fragmentation problem gets misfiled as a
@@ -363,6 +375,12 @@ and the blocking-handler contract that drives these.
   — if you set it on a node that matters, re-run your own throughput row first.
   A binary that embeds SIPhon as a library can bake the same string in via
   `siphon::install_allocator!("narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0")`.
+- **File descriptors:** one per TCP, TLS or WebSocket client, plus a few
+  hundred for siphon itself. siphon raises its soft `RLIMIT_NOFILE` to the hard
+  limit at startup (logged as `RLIMIT_NOFILE soft 1024 -> 524288 (hard 524288)`),
+  so set the hard limit to what the node should hold: `ulimits: nofile:` in
+  compose, `LimitNOFILE=` in a systemd unit. Docker and systemd already default
+  the hard limit to 524288.
 - **Stability over heroics:** if a node is unstable under load, fix the instability —
   don't paper over it with more nodes. The liveness watchdogs
   (`script.handler_stall_abort_secs` for the handler pool,
@@ -438,6 +456,45 @@ That's enough to run a redundant SIPhon `StatefulSet` behind a `Service`. Scale 
 terminating delivery. Anything fancier (HPA on cps, per-pod SRV, Diameter SCTP) is a
 deployment-specific exercise, not something to bake into a starter manifest.
 
+### Cache backend health
+
+Each `cache:` entry keeps one connection to its Redis and probes it with `PING`
+once a second, used or not. When the server goes away (restart, failover,
+network), the connection is redialled; nothing has to be restarted.
+
+- **While it is unreachable**, cache calls fail at once instead of each waiting
+  on a connect: `cache.fetch` returns `None`, `cache.store` / `cache.delete`
+  return `False`. Each is counted in `siphon_cache_errors_total{cache,op}`, the
+  gauge `siphon_cache_backend_up{cache}` reads `0`, and the outage is logged
+  once at `error`, the recovery once at `info`.
+- **Readiness does not follow it unless you say so.** By default a cache whose
+  Redis is down leaves `/admin/ready` at `200`: the gauge and the error counter
+  are the signal, and the node keeps serving whatever does not need the cache.
+- **Mark a cache the node cannot serve without** with
+  `required_for_readiness: true` (routing state a script reads, where a `fetch`
+  returning `None` for a key that exists means a wrong answer). `/admin/ready`
+  then answers `503` naming the cache, from process start until its Redis first
+  answers and again whenever it is unreachable, so an orchestrator stops
+  sending the node traffic. With one Redis shared by every node, a required
+  cache takes all of them out of rotation together when that Redis is down;
+  decide per cache whether a node without it is better than no node.
+  `/admin/health` never changes: restarting the process would not bring Redis
+  back.
+- **A command caught by a dropped connection** is sent again once on the new
+  connection when that is safe: `fetch`, `store`, `delete`, `exists`, `expire`,
+  `list_len`, `list_len_sum`. `list_push` and `list_pop_all` are not repeated
+  (a repeat could queue an item twice, or drop the items the first attempt
+  already removed): they report failure once and the next call works.
+
+```yaml
+cache:
+  - name: flows            # routing state: no Redis, not ready
+    url: "redis://redis.example.com:6379"
+    required_for_readiness: true
+  - name: cnam             # optional lookup: keep serving without it (default)
+    url: "redis://redis.example.com:6379"
+```
+
 ### Redis / Valkey Sentinel
 
 Registrar persistence and named caches accept either the existing `url` or a
@@ -509,3 +566,70 @@ rediscovery.
 
 Cache `store` and `delete` return `false` when the Redis write fails, even if
 the local LRU was updated; they no longer report a failed write as successful.
+
+### Redis / Valkey over TLS
+
+A `rediss://` URL connects over TLS (rustls) and verifies the server
+certificate: its chain and its name, against the host in the URL. A
+certificate whose subjectAltName is an IP address verifies when the URL names
+that address. There is no setting that turns verification off.
+
+Without anything else the certificate must chain to the public web roots built
+into the binary (the Mozilla set), not to the host's trust store. A managed
+Redis or Valkey usually signs with a private CA; give that CA as a PEM bundle
+in `tls.ca_file`, beside `url`, and the server is verified against it alone:
+
+```yaml
+registrar:
+  backend: redis
+  redis:
+    url: "rediss://:${REDIS_PASSWORD}@192.0.2.10:6380/0"
+    tls:
+      ca_file: /etc/siphon/redis-ca.pem
+
+cache:
+  - name: routing
+    url: "rediss://valkey.example.net:6380/1"
+    tls:
+      ca_file: /etc/siphon/redis-ca.pem
+```
+
+The URL carries the same setting as a `ca_file` parameter, so a target written
+from the environment needs no other key, and a shard in `urls` takes it too:
+
+```yaml
+cache:
+  - name: routing
+    url: "${CACHE_URL:-redis://192.0.2.10:6379}"
+# CACHE_URL=rediss://192.0.2.10:6380/1?ca_file=/etc/siphon/redis-ca.pem
+```
+
+Percent-encode a path that holds anything but letters, digits and `/ - . _ ~`.
+Give the CA in one place, `tls.ca_file` or the URL, not both.
+
+A Sentinel set uses TLS when `tls:` stands beside `sentinel:` (an empty
+`tls: {}` verifies against the public roots), or when its URL starts with
+`rediss+sentinel://`, which takes the same `ca_file` parameter. TLS then covers
+the connections to the sentinels and to the data nodes, all verified against
+the one CA. Sentinels report data nodes by IP address unless they are set to
+announce hostnames, so the data nodes' certificates need those addresses as
+subjectAltNames.
+
+```yaml
+registrar:
+  backend: redis
+  redis:
+    sentinel:
+      addresses: ["192.0.2.10:26379", "192.0.2.11:26379", "192.0.2.12:26379"]
+      master: primary
+    tls:
+      ca_file: /etc/siphon/redis-ca.pem
+# or: url: "rediss+sentinel://192.0.2.10,192.0.2.11,192.0.2.12/primary?ca_file=/etc/siphon/redis-ca.pem"
+```
+
+The file is read and checked when the configuration loads: a `ca_file` that is
+missing, holds no certificate or holds one that is not a usable CA stops the
+start with an error, as does `tls:` or `ca_file` on a `redis://` or
+`redis+sentinel://` target. It is read again at each reconnect, so a replaced
+bundle is picked up without a restart; if it has become unreadable the
+reconnect fails and says so, it does not fall back to the public roots.

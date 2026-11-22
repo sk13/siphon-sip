@@ -64,6 +64,7 @@ mod identity;
 mod in_dialog;
 mod inbound;
 mod inbound_filter;
+mod inflight_invite;
 mod intercept;
 #[cfg(test)]
 mod ipsec_dereg_tests;
@@ -78,6 +79,8 @@ mod late_answer;
 mod liveness;
 #[cfg(test)]
 mod liveness_network_dereg_tests;
+#[cfg(test)]
+mod liveness_ownership_tests;
 mod media_init;
 mod proxy_dialog_state;
 mod proxy_release;
@@ -91,15 +94,17 @@ mod response_builder;
 mod rtpengine_events;
 mod sanitize;
 mod send;
-mod srs;
+pub(crate) mod srs;
 mod stale_shed;
 mod state;
 mod sweep;
 mod target;
 mod tasks;
 mod timers;
+mod uac_transactions;
 #[cfg(test)]
 mod unprotected_response_tests;
+mod x3_delivery;
 
 #[cfg(test)]
 mod a_leg_reliable_provisional_tests;
@@ -216,6 +221,8 @@ mod dialog_state_events_tests;
 #[cfg(test)]
 mod dialog_state_transfer_tests;
 #[cfg(test)]
+mod direct_request_handler_tests;
+#[cfg(test)]
 mod early_dial_tests;
 #[cfg(test)]
 mod early_dialog_route_set_tests;
@@ -236,6 +243,8 @@ mod held_bye_tests;
 #[cfg(test)]
 mod inbound_drop_tests;
 #[cfg(test)]
+mod inflight_invite_tests;
+#[cfg(test)]
 mod invite_response_path_tests;
 #[cfg(test)]
 mod late_provisional_tests;
@@ -246,7 +255,13 @@ mod lcr_ring_timeout_tests;
 #[cfg(test)]
 mod lcr_route_bookkeeping_tests;
 #[cfg(test)]
+mod li_conference_tests;
+#[cfg(test)]
+mod li_multi_delivery_tests;
+#[cfg(test)]
 mod li_session_tests;
+#[cfg(test)]
+mod li_ws_takeover_tests;
 #[cfg(test)]
 mod listener_identity_tests;
 #[cfg(test)]
@@ -260,6 +275,8 @@ mod media_summary_bridge_tests;
 #[cfg(test)]
 mod media_summary_event_tests;
 #[cfg(test)]
+mod notify_headers_tests;
+#[cfg(test)]
 mod on_provisional_tests;
 #[cfg(test)]
 mod originate_ack_retransmit_tests;
@@ -270,6 +287,8 @@ mod originate_group_tests;
 #[cfg(test)]
 mod originate_media_source_tests;
 #[cfg(test)]
+mod originate_progress_tests;
+#[cfg(test)]
 mod originate_route_tests;
 #[cfg(test)]
 mod originate_test_harness;
@@ -277,6 +296,10 @@ mod originate_test_harness;
 mod originate_tests;
 #[cfg(test)]
 mod originated_cancel_awaits_provisional_tests;
+#[cfg(test)]
+mod originated_reoffer_tests;
+#[cfg(test)]
+mod originated_terminate_tests;
 #[cfg(test)]
 mod own_process_test;
 #[cfg(test)]
@@ -286,11 +309,15 @@ mod provisional_presentation_tests;
 #[cfg(test)]
 mod proxy_2xx_retransmission_tests;
 #[cfg(test)]
+mod proxy_ack_egress_tests;
+#[cfg(test)]
 mod proxy_branch_final_tests;
 #[cfg(test)]
 mod proxy_cancel_awaits_provisional_tests;
 #[cfg(test)]
 mod proxy_cancel_upstream_tests;
+#[cfg(test)]
+mod proxy_cancel_while_scripted_tests;
 #[cfg(test)]
 mod proxy_cancel_wire_tests;
 #[cfg(test)]
@@ -364,6 +391,8 @@ mod script_info_tests;
 #[cfg(test)]
 mod script_refer_tests;
 #[cfg(test)]
+mod script_reoffer_body_tests;
+#[cfg(test)]
 mod sdp_strip_tests;
 #[cfg(test)]
 mod seat_reoffer_tests;
@@ -384,13 +413,29 @@ mod single_listener_snapshot_tests;
 #[cfg(test)]
 mod spiral_invite_tests;
 #[cfg(test)]
+mod srs_control_tests;
+#[cfg(test)]
+mod srs_events_tests;
+#[cfg(test)]
+mod srs_handshake_tests;
+#[cfg(test)]
+mod srs_stereo_tests;
+#[cfg(test)]
+mod srs_tee_tests;
+#[cfg(test)]
 mod stale_in_dialog_request_tests;
 #[cfg(test)]
 mod stale_shed_tests;
 #[cfg(test)]
+mod stasis_end_initiator_tests;
+#[cfg(test)]
 mod stop_the_world_tests;
 #[cfg(test)]
 mod subscribe_notify_before_2xx_tests;
+#[cfg(test)]
+mod subscribe_notify_over_mtu_tests;
+#[cfg(test)]
+mod subscribe_notify_response_tests;
 #[cfg(test)]
 mod subscribe_reply_order_tests;
 #[cfg(test)]
@@ -415,6 +460,8 @@ mod tls_verify_server_tests;
 mod transfer_bye_tests;
 #[cfg(test)]
 mod transfer_ingress_tests;
+#[cfg(test)]
+mod uas_answer_session_timer_tests;
 #[cfg(test)]
 mod uas_bad_extension_tests;
 #[cfg(test)]
@@ -455,16 +502,17 @@ pub(crate) use b2bua::{
     b2bua_originate_with_route, b2bua_reject_call_with_headers, b2bua_reoffer,
     b2bua_replace_peer_dialling, b2bua_send_info, b2bua_session_sdp, b2bua_set_local_contact,
     b2bua_set_session_timer, b2bua_take_over_is_anchored, bridge_calls_with_state,
-    checked_contact_host, checked_contact_user, dial_answered_payload, dial_branch_identity,
-    dial_branch_summary, dial_bridge_caller, dial_bridge_join, dial_bridge_refuse_phone,
-    dial_bridge_spec, dial_bridge_start, dial_targets_for_aor, forget_reoffer, forget_sent_info,
-    set_caller_contact_host, set_caller_contact_user, AdoptRequest, CallerContactHostRefusal,
-    ControllerReferRefusal, DialBridgeCaller, DialBridgeListener, DialBridgePlan,
-    DialBridgeRefusal, DialBridgeSender, DialBridgeSignal, DialBridgeStartError, DialCancelRefusal,
-    DialError, DialOffer, DialShaping, DialTarget, DispatcherHandle, DropOutcome,
-    OriginateGroupAnswers, OriginateGroupFailure, OriginateGroupSink, OriginateGroupSpec,
-    OriginateGroupStrategy, OriginateGroupWinner, OriginateLegProgress, Reoffered, ReplacementDial,
-    RunningDispatcher, DIAL_BRIDGE_CALLER_GONE, DIAL_CANCELLED, DIAL_RINGBACK_ORIGIN,
+    check_reoffer_headers, checked_contact_host, checked_contact_user, dial_answered_payload,
+    dial_branch_identity, dial_branch_summary, dial_bridge_caller, dial_bridge_join,
+    dial_bridge_refuse_phone, dial_bridge_spec, dial_bridge_start, dial_targets_for_aor,
+    forget_sent_info, set_caller_contact_host, set_caller_contact_user, AdoptRequest,
+    CallerContactHostRefusal, ControllerReferRefusal, DialBridgeCaller, DialBridgeListener,
+    DialBridgePlan, DialBridgeRefusal, DialBridgeSender, DialBridgeSignal, DialBridgeStartError,
+    DialCancelRefusal, DialError, DialOffer, DialShaping, DialTarget, DispatcherHandle,
+    DropOutcome, OriginateGroupAnswers, OriginateGroupFailure, OriginateGroupSink,
+    OriginateGroupSpec, OriginateGroupStrategy, OriginateGroupWinner, OriginateLegProgress,
+    ReplacementDial, RunningDispatcher, DIAL_BRIDGE_CALLER_GONE, DIAL_CANCELLED,
+    DIAL_RINGBACK_ORIGIN,
 };
 pub(crate) use b2bua::{
     b2bua_dial_refusal, b2bua_progress_call_anchored_from, b2bua_progress_call_anchored_with_flags,
@@ -477,6 +525,9 @@ pub use media_init::{init_rtpengine, spawn_rtpengine_health_check};
 pub(crate) use proxy_release::proxy_release_call;
 pub(crate) use state::ProxyRfState;
 pub use state::{publish_store_gauges, DrainState, ReliableProvisional};
+#[cfg(test)]
+pub(crate) use target::forget_tcp_probe;
+pub(crate) use target::{OriginatedOverMtu, OriginatedTcp};
 
 use b2bua::*;
 use cancel_ack::*;
@@ -490,6 +541,7 @@ use identity::*;
 use in_dialog::*;
 use inbound::*;
 use inbound_filter::*;
+use inflight_invite::*;
 use intercept::*;
 use late_answer::*;
 use liveness::*;
@@ -511,6 +563,7 @@ use sweep::*;
 use target::*;
 use tasks::*;
 use timers::*;
+use uac_transactions::*;
 
 /// RTPEngine wiring produced by [`init_rtpengine`]: the media-control backend
 /// (rtpengine NG or native siphon-rtp), the media session store, and the
@@ -832,6 +885,8 @@ pub async fn run(
         held_byes: Arc::new(DashMap::new()),
         pending_reinvite_acks: Arc::new(DashMap::new()),
         cancelled_invites: Arc::new(DashMap::new()),
+        scripted_invites: Arc::new(DashMap::new()),
+        inflight_invites: Arc::new(InflightInviteStore::default()),
         completed_invites: CompletedInvites::default(),
         originate_groups: Arc::new(crate::dispatcher::b2bua::OriginateGroupStore::new()),
         dial_bridges: Arc::new(crate::dispatcher::b2bua::DialBridgeStore::new()),
@@ -868,6 +923,9 @@ pub async fn run(
     if let Some(registrant) = state.registrant_manager.as_ref() {
         registrant.attach_transactions(Arc::new(RegisterTransactionLayer::of(&state)));
     }
+    // So does every other non-INVITE request siphon originates as a UAC, for a
+    // script or for itself (RFC 3261 §17.1.2.2).
+    attach_uac_transactions(&state);
 
     // Published now as well as on the sweep, so the limit gauges are right
     // from the first scrape rather than thirty seconds in.
@@ -885,6 +943,7 @@ pub async fn run(
     spawn_diameter_incoming(&state, diameter_incoming_rx);
 
     spawn_rtpengine_events(&state, rtpengine_events_rx);
+    intercept::watch_engine_calls(&state);
 
     spawn_conference_change_events(Arc::new(RunningDispatcher));
 
@@ -892,6 +951,12 @@ pub async fn run(
 
     while let Ok(inbound) = inbound_rx.recv_async().await {
         let state = Arc::clone(&state);
+
+        // An initial INVITE is registered here, in arrival order and before any
+        // worker has it, so a CANCEL that another worker takes right behind it
+        // finds it whatever the workers' pace (see `b2bua::inflight`). The guard
+        // goes with the job and ends the registration when the job does.
+        let inflight_invite = inflight_invite::register_inbound(&inbound, &state);
 
         // Both requests and responses may invoke Python handlers
         // (on_request and on_reply), so dispatch on the fixed Python executor
@@ -904,6 +969,7 @@ pub async fn run(
         // running the script for an answer that would arrive too late
         // (see `stale_shed`).
         crate::script::py_executor::spawn_with_queue_wait(move |queue_wait| {
+            let _inflight_invite = inflight_invite;
             inbound::handle_inbound_after_queue(inbound, queue_wait, &state);
         });
     }
@@ -913,7 +979,24 @@ pub async fn run(
 
 /// Create Rust-backed auth, registrar, log, and proxy utility singletons
 /// and inject them into the Python `siphon` module, replacing the Python stubs.
+///
+/// The `cache` namespace gets a cache manager of its own, which nothing
+/// probes: it finds a lost Redis again through its own commands. The server
+/// shares one manager between the namespace and its other users and watches
+/// it ([`crate::cache::CacheManager::watch_backends`]).
 pub fn inject_python_singletons(config: &Config) {
+    let cache_manager = Arc::new(crate::cache::CacheManager::new(
+        config.cache.as_deref().unwrap_or(&[]),
+    ));
+    inject_python_singletons_with_cache(config, cache_manager);
+}
+
+/// [`inject_python_singletons`] with the cache manager (local LRU + optional
+/// Redis) the `cache` namespace reads and writes through.
+pub(crate) fn inject_python_singletons_with_cache(
+    config: &Config,
+    cache_manager: Arc<crate::cache::CacheManager>,
+) {
     let dns_resolver = Arc::new(match SipResolver::from_system() {
         Ok(resolver) => resolver,
         Err(error) => {
@@ -929,7 +1012,10 @@ pub fn inject_python_singletons(config: &Config) {
         max_contacts: config.registrar.max_contacts.unwrap_or(10) as usize,
         enforce_auth_aor_match: config.registrar.enforce_auth_aor_match,
     };
-    let registrar = Arc::new(Registrar::new(registrar_config));
+    let registrar = Arc::new(
+        Registrar::new(registrar_config)
+            .with_event_capacity(config.registrar.effective_event_capacity()),
+    );
     let py_registrar = PyRegistrar::new(Arc::clone(&registrar));
 
     // Build PyAuth from config
@@ -1026,10 +1112,6 @@ pub fn inject_python_singletons(config: &Config) {
     let py_proxy_utils = crate::script::api::proxy_utils::PyProxyUtils::new(dns_resolver)
         .with_enum_servers(enum_servers);
 
-    // Cache namespace (local LRU + optional Redis)
-    let cache_manager = std::sync::Arc::new(crate::cache::CacheManager::new(
-        config.cache.as_deref().unwrap_or(&[]),
-    ));
     let py_cache = crate::script::api::cache::PyCacheNamespace::new(cache_manager);
 
     // Store singletons in the global so install_siphon_module() will inject

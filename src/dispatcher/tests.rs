@@ -1421,6 +1421,36 @@ fn family_egress_socket_picks_the_listener_in_the_destination_family() {
 
 /// The sent-by of an unpinned request follows the same pick, so a 2xx ACK
 /// relayed to an IPv6 UAS names the IPv6 listener it leaves from, bracketed.
+/// UDP and TCP listeners on different addresses, no `advertise`: each
+/// transport's Via host is its own listener's, not the first listener of any
+/// transport (`local_addr`).
+#[test]
+fn via_host_names_the_transports_own_listener_when_nothing_is_advertised() {
+    let mut dispatcher = super::test_dispatcher::test_dispatcher();
+    let udp: SocketAddr = "192.0.2.10:5061".parse().unwrap();
+    let tcp: SocketAddr = "192.0.2.20:5060".parse().unwrap();
+    let wildcard_tls: SocketAddr = "0.0.0.0:5061".parse().unwrap();
+    dispatcher.state.local_addr = udp;
+    dispatcher.state.advertised_addrs = std::collections::HashMap::new();
+    dispatcher.state.listen_addrs = std::collections::HashMap::from([
+        (Transport::Udp, udp),
+        (Transport::Tcp, tcp),
+        (Transport::Tls, wildcard_tls),
+    ]);
+    assert_eq!(dispatcher.state.via_host(&Transport::Udp), "192.0.2.10");
+    assert_eq!(dispatcher.state.via_host(&Transport::Tcp), "192.0.2.20");
+    assert_eq!(
+        dispatcher
+            .state
+            .a_leg_advertised_host(None, &Transport::Tcp),
+        "192.0.2.20"
+    );
+    // A wildcard listener names no address: the previous choice stands.
+    assert_eq!(dispatcher.state.via_host(&Transport::Tls), "192.0.2.10");
+    // No listener for the transport at all: the previous choice stands.
+    assert_eq!(dispatcher.state.via_host(&Transport::Sctp), "192.0.2.10");
+}
+
 #[test]
 fn unpinned_sent_by_names_the_listener_in_the_destination_family() {
     let mut dispatcher = super::test_dispatcher::test_dispatcher();
@@ -6484,6 +6514,7 @@ fn rescue_store_with_dialog(call_id: &str) -> ProxySessionStore {
             transport: Transport::Udp,
             connection_id: ConnectionId::default(),
             flow_request_uri: None,
+            egress_local_addr: None,
         },
     );
     store.insert(session);
@@ -6539,6 +6570,7 @@ fn resume_reinvite_still_reroutes_after_hold_transaction_cleanup() {
             transport: Transport::Udp,
             connection_id: ConnectionId::default(),
             flow_request_uri: None,
+            egress_local_addr: None,
         },
     );
     store.insert(hold_session);
@@ -6607,6 +6639,7 @@ fn rescue_declines_when_established_branch_is_also_ourselves() {
             transport: Transport::Udp,
             connection_id: ConnectionId::default(),
             flow_request_uri: None,
+            egress_local_addr: None,
         },
     );
     store.insert(session);
@@ -7680,76 +7713,6 @@ fn fork_branch_updates_request_uri() {
         ruri.contains("bob@192.168.1.50"),
         "fork branch R-URI should be updated to target contact: {ruri}"
     );
-}
-
-#[test]
-fn srs_answer_flips_sendonly_to_recvonly() {
-    let sdp = concat!(
-        "v=0\r\n",
-        "o=- 1234 5678 IN IP4 10.0.0.1\r\n",
-        "s=-\r\n",
-        "t=0 0\r\n",
-        "m=audio 10000 RTP/AVP 8 101\r\n",
-        "c=IN IP4 10.0.0.1\r\n",
-        "a=sendonly\r\n",
-        "m=audio 10002 RTP/AVP 8 101\r\n",
-        "c=IN IP4 10.0.0.1\r\n",
-        "a=sendonly\r\n",
-    );
-    let mut body = sdp.as_bytes().to_vec();
-    fix_srs_answer_sdp_direction(&mut body);
-    let result = String::from_utf8(body).unwrap();
-    assert!(!result.contains("a=sendonly"), "sendonly should be flipped");
-    assert_eq!(result.matches("a=recvonly").count(), 2);
-}
-
-#[test]
-fn srs_answer_flips_recvonly_to_sendonly() {
-    let sdp = concat!(
-        "v=0\r\n",
-        "o=- 1234 5678 IN IP4 10.0.0.1\r\n",
-        "s=-\r\n",
-        "t=0 0\r\n",
-        "m=audio 10000 RTP/AVP 8\r\n",
-        "a=recvonly\r\n",
-    );
-    let mut body = sdp.as_bytes().to_vec();
-    fix_srs_answer_sdp_direction(&mut body);
-    let result = String::from_utf8(body).unwrap();
-    assert!(result.contains("a=sendonly"));
-    assert!(!result.contains("a=recvonly"));
-}
-
-#[test]
-fn srs_answer_leaves_sendrecv_unchanged() {
-    let sdp = concat!(
-        "v=0\r\n",
-        "o=- 1234 5678 IN IP4 10.0.0.1\r\n",
-        "s=-\r\n",
-        "t=0 0\r\n",
-        "m=audio 10000 RTP/AVP 8\r\n",
-        "a=sendrecv\r\n",
-    );
-    let mut body = sdp.as_bytes().to_vec();
-    fix_srs_answer_sdp_direction(&mut body);
-    let result = String::from_utf8(body).unwrap();
-    assert!(result.contains("a=sendrecv"));
-}
-
-#[test]
-fn srs_answer_no_direction_unchanged() {
-    let sdp = concat!(
-        "v=0\r\n",
-        "o=- 1234 5678 IN IP4 10.0.0.1\r\n",
-        "s=-\r\n",
-        "t=0 0\r\n",
-        "m=audio 10000 RTP/AVP 8\r\n",
-        "c=IN IP4 10.0.0.1\r\n",
-    );
-    let mut body = sdp.as_bytes().to_vec();
-    let original = body.clone();
-    fix_srs_answer_sdp_direction(&mut body);
-    assert_eq!(body, original);
 }
 
 // --- parse_contact_expires tests ---
@@ -9018,6 +8981,7 @@ const FLOW_CONTACT: &str = "sip:+15550100001@10.20.30.40:12104;transport=TLS";
 fn flow_pinned_branch(flow_request_uri: Option<&str>) -> ClientBranch {
     ClientBranch {
         destination: "203.0.113.37:12104".parse().unwrap(),
+        egress_local_addr: None,
         transport: Transport::Tls,
         connection_id: ConnectionId(77),
         flow_request_uri: flow_request_uri.map(|uri| parse_uri_standalone(uri).unwrap()),

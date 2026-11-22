@@ -47,12 +47,18 @@ listen:
   udp_recv_buffer_bytes: 1048576
   # Path MTU (bytes) for the outbound UDP request path (RFC 3261 §18.1.1).
   # When set, an outbound SIP request built for UDP whose serialised length
-  # exceeds mtu-200 is relayed over TCP instead (if the next hop has a reachable
+  # exceeds mtu-200 is sent over TCP instead (if the next hop has a reachable
   # TCP path), else it stays on UDP with a warning.  This prevents oversized
   # requests (e.g. a large reg-event NOTIFY) from IP-fragmenting and being
-  # silently dropped by peers with strict ICMP filtering.  Default: off (unset),
-  # so UDP-at-any-size behaviour is unchanged.  1280 = the IPv6 minimum MTU, a
-  # safe lower bound for dual-stack IMS core legs.
+  # silently dropped by peers with strict ICMP filtering.  Applies to relayed
+  # and forked requests, B2BUA B-legs, and the requests a script originates
+  # (proxy.send_request, proxy.subscribe_state NOTIFY / SUBSCRIBE,
+  # presence.notify); a target URI with ;transport=udp keeps an originated
+  # request on UDP.  Counted in siphon_mtu_tcp_upgrade_total{path}.
+  # Default: off (unset), so UDP-at-any-size behaviour is unchanged.  RFC 3261
+  # names 1300 bytes as the limit when the path MTU is unknown, which is
+  # mtu: 1500 here.  1280 = the IPv6 minimum MTU, a safe lower bound for
+  # dual-stack IMS core legs.
   # mtu: 1280
   udp:
     - "0.0.0.0:5060"    # Standard SIP (PSTN gateways, legacy UEs)
@@ -335,6 +341,10 @@ script:
   #
   # sync_pool_size: <int>          # core (always-on) threads. Default: max(8, 2 x CPUs).
   # sync_pool_max: <int>           # elastic ceiling. Default: max(32, 4 x core).
+  #                                # Never below core: a max under the core
+  #                                # (default 2 x CPUs) is raised to it, with a
+  #                                # startup warning. Set sync_pool_size too to
+  #                                # cap lower.
   #                                # Each grown worker costs ~2 MB of persistent
   #                                # Python heap, so peak memory ~= sync_pool_max
   #                                # x 2 MB. Lower it on memory-constrained NFs
@@ -373,6 +383,60 @@ script:
   #                                # trip (30 s), so reaching it means something
   #                                # is never going to arrive. The handler is
   #                                # named in the log.
+  # direct_dispatch: off           # off | on. With `on`, an async
+  #                                # @proxy.on_request handler, the Diameter
+  #                                # server handlers and a handler an extension
+  #                                # calls through the script handle (HTTP
+  #                                # route, SMPP/GTP-C handler) are stepped on
+  #                                # their asyncio driver without an asyncio
+  #                                # task while they await only siphon's own
+  #                                # awaitables: less CPU per await. Use
+  #                                # tasks.gather, not asyncio.gather, to keep
+  #                                # a handler there. A handler that uses
+  #                                # asyncio itself (asyncio.sleep, a foreign
+  #                                # future) becomes a normal task the first
+  #                                # time it does and starts as one from then
+  #                                # on. Each driver takes at most 4096 such
+  #                                # handlers in flight; past that a new
+  #                                # request is refused at once (SIP 503,
+  #                                # Diameter 3004, Err to an extension) and
+  #                                # counts in
+  #                                # siphon_runner_admission_rejected_total.
+  #                                # SIP request and Diameter handlers are not
+  #                                # affected. Default off.
+  #
+  # --- Python garbage collector (see docs/handler-execution-model.md) ---
+  # On free-threaded Python every collection stops all threads and walks the
+  # whole heap, so it takes as long as the heap is large (about 35 ms for 2
+  # million objects) whatever it frees. Both keys are applied once at startup
+  # and default to leaving CPython alone.
+  # gc:
+  #   freeze_after_load: false     # true: one full collection, then gc.freeze(),
+  #                                # once the script and extensions have loaded.
+  #                                # Later collections skip everything alive at
+  #                                # that point (35 ms -> 17 ms measured on that
+  #                                # heap). A frozen reference cycle is never
+  #                                # freed. Not repeated on a script reload: the
+  #                                # startup copy of the script's modules stays
+  #                                # allocated after the first reload (once, not
+  #                                # per reload) and reloaded modules are
+  #                                # collected as usual. Set threshold with it:
+  #                                # a frozen heap no longer holds collections
+  #                                # back, so alone this makes them shorter but
+  #                                # far more frequent (a quarter of
+  #                                # siphon_python_gc_frozen_objects is a good
+  #                                # threshold to start from).
+  #   threshold: 50000             # gc.set_threshold(N). Unset = CPython's 2000.
+  #                                # A collection is considered once more than N
+  #                                # container objects are new (and at least a
+  #                                # quarter of the unfrozen heap); it runs when
+  #                                # memory grew by a tenth, or once 40 x N have
+  #                                # been set aside. Higher = fewer collections,
+  #                                # cyclic garbage held longer.
+  #                                # 0 (collection off) and values above
+  #                                # 53687091 are refused at startup.
+  # Observability: siphon_python_gc_pause_seconds, _collections_total,
+  # _collected_total, _uncollectable_total, _young_objects, _frozen_objects.
   # Observability: siphon_pyexec_inflight / _queue_depth / _pool_size / _pool_max
   # / _jobs_completed_total / _jobs_shed_total on /metrics. Alert on a sustained
   # _jobs_shed_total rate or pool_size pinned at pool_max while saturated.
@@ -396,6 +460,10 @@ registrar:
   #   AoR (call hijack) or deregister B. Default false. Leave OFF for IMS
   #   deployments where the public identity (AoR) differs from the private auth
   #   identity — those authorize via the implicit registration set instead.
+  # event_capacity: 4096   # state-change events (@registrar.on_change,
+  #   RegistrationChanged) that may wait for a slow consumer before it lags and
+  #   is re-told every registered AoR as a "snapshot". Default 4096, floor 64.
+  #   Size it above a registration burst (a restart re-registering every UE).
 
   # Redis persistence (backend: redis)
   # Survives restarts; required when RTPEngine or dialog state also uses Redis.
@@ -410,12 +478,22 @@ registrar:
   #   #   password: "${REDIS_PASSWORD}"             # optional, data nodes
   #   #   sentinel_password: "${SENTINEL_PASSWORD}" # optional, Sentinels
   #   #   db: 0                                     # optional, default 0
+  #   # TLS: a rediss:// (or rediss+sentinel://) URL. The server certificate is
+  #   # always verified; for a private CA give its PEM bundle here, or in the
+  #   # URL as ?ca_file=/etc/siphon/redis-ca.pem. See docs/deployment.md.
+  #   # tls:
+  #   #   ca_file: /etc/siphon/redis-ca.pem
   #   # Sharded: shard_count plus urls, each a URL string or a sentinel: mapping.
   #   key_prefix: "siphon:reg:"   # namespace prefix (default: "siphon:reg:")
   #   ttl_slack_secs: 30          # extra seconds beyond expires for race safety
   #   read_through_ttl_ms: 1000   # how long a node serves an AoR from memory before
   #   # reading Redis again: the bound on how stale another node's registration,
   #   # refresh or removal can look. 0 = memory only (no read-through).
+  #   required_for_readiness: false   # default. A Redis that is down at start is
+  #   # retried every second in the background (the node runs on memory alone
+  #   # until it answers; then it restores, drops the restored stream bindings
+  #   # and writes what it accepted meanwhile through). true holds /admin/ready
+  #   # at 503 until it has answered. siphon_registrar_backend_up shows which.
   #   presence_key_prefix: "siphon:presence:"
   #   # presence subscriptions (presence.subscribe_dialog) are written through
   #   # to this Redis under their own prefix and restored at boot, so a
@@ -430,6 +508,8 @@ registrar:
   # postgres:
   #   url: "postgres://user:pass@localhost/siphon"
   #   table: "registrar"
+  #   required_for_readiness: false   # as for redis: retried in the background,
+  #   # true holds /admin/ready at 503 until the first connection
 
   # Registration liveness — network-initiated deregistration when a UE
   # vanishes without a SIP de-REGISTER (default off until proven in the field).
@@ -1057,8 +1137,17 @@ auth:
 #   - name: "cnam"
 #     url: "redis://127.0.0.1:6379"
 #     # or sentinel: {addresses: [...], master: primary}, as for the registrar
+#     # TLS with a private CA, as for the registrar: a rediss:// url and
+#     # tls: {ca_file: /etc/siphon/redis-ca.pem}, or ?ca_file=... in the url
 #     local_ttl_secs: 60       # optional in-process LRU in front of Redis
 #     local_max_entries: 10000
+#     # Each cache's Redis is probed once a second. While it is unreachable,
+#     # cache calls fail at once (fetch -> None, store -> False) and the gauge
+#     # siphon_cache_backend_up{cache} reads 0. Set true for a cache the node
+#     # cannot serve without: /admin/ready then answers 503 while its Redis is
+#     # unreachable, so the node leaves rotation. Off by default, because with
+#     # one Redis shared by every node that pulls all of them together.
+#     required_for_readiness: false   # default
 
 # ---------------------------------------------------------------------------
 # Media engine (rtpengine, native siphon-rtp, or classic rtpproxy)
@@ -2048,12 +2137,22 @@ auth:
 #   @srs.on_invite                    # accept/reject incoming recording
 #   @srs.on_session_end               # post-processing after recording ends
 #
+# Session Recording Server (RFC 7866): siphon receives recordings a remote SRC
+# offers. An INVITE is taken as a recording session only with `Require: siprec`
+# and `+sip.src` on its Contact (RFC 7866 6.2); each offered stream is answered
+# recvonly on a siphon-rtp engine call of its own and recorded to a WAV file in
+# the session's directory. Requires media.backend: siphon-rtp.
+#
 # srs:
 #   enabled: false                    # master switch (disabled by default)
 #   recording_dir: "/var/lib/siphon/recordings"  # base directory for recordings
 #   max_sessions: 1000                # maximum concurrent recording sessions
-#   rtpengine_profile: "srs_recording"  # RTPEngine media profile to use
-#   backend: file                     # storage backend: "file" or "http"
+#   rtpengine_profile: "srs_recording"  # media profile each stream is answered with (built-in or media.profiles)
+#   app: recorder                     # optional: offer each session to this control.apps
+#                                     # entry (StasisStart kind: siprec); it accepts or rejects
+#   backend: file                     # storage backend: "file", "http" or "none"; "none"
+#                                     # stores nothing, for an app that stores each recording
+#                                     # itself (anything else is refused at startup)
 #   file:
 #     base_dir: "/var/lib/siphon/recordings"
 #   http:

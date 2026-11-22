@@ -680,6 +680,29 @@ impl Call {
         self.sip(SipVerb::Reject, args).await.map(drop)
     }
 
+    /// Accept a recording session (a channel whose `StasisStart` has `kind:
+    /// "siprec"`): siphon answers the recording client and records each stream
+    /// as `recording` says. Refuse one with [`reject`](Self::reject).
+    pub async fn accept_recording(&self, recording: &RecordingAccept) -> Result<(), ControlError> {
+        let mut args = json!({});
+        if let Some(profile) = &recording.profile {
+            args["profile"] = json!(profile);
+        }
+        if let Some(format) = recording.format {
+            args["format"] = json!(format.as_str());
+        }
+        if let Some(bitrate_bps) = recording.bitrate_bps {
+            args["bitrate_bps"] = json!(bitrate_bps);
+        }
+        if let Some(channels) = recording.channels {
+            args["channels"] = json!(channels.as_str());
+        }
+        if let Some(path) = &recording.path {
+            args["path"] = json!(path);
+        }
+        self.sip(SipVerb::Accept, args).await.map(drop)
+    }
+
     /// Hang up: BYE an answered call, or reject an unanswered one.
     pub async fn hangup(&self) -> Result<(), ControlError> {
         self.sip(SipVerb::Hangup, json!({})).await.map(drop)
@@ -1122,6 +1145,7 @@ pub(crate) struct SipFacade {
     call_tx: Mutex<Option<mpsc::UnboundedSender<Call>>>,
     channels: Mutex<HashMap<String, mpsc::UnboundedSender<CallEvent>>>,
     app_handler: Mutex<Option<app_event::AppEventHandler>>,
+    reconnect_handler: Mutex<Option<app_event::ReconnectHandler>>,
 }
 
 impl SipFacade {
@@ -1131,6 +1155,7 @@ impl SipFacade {
             call_tx: Mutex::new(None),
             channels: Mutex::new(HashMap::new()),
             app_handler: Mutex::new(None),
+            reconnect_handler: Mutex::new(None),
         })
     }
 
@@ -1158,6 +1183,7 @@ impl SipFacade {
         match event {
             ClientEvent::Event(frame) => self.handle_event(frame, commander),
             ClientEvent::Reattach(snapshot) => self.reattach(snapshot, commander),
+            ClientEvent::Reconnected { instance_epoch } => self.deliver_reconnect(instance_epoch),
         }
     }
 
@@ -1426,6 +1452,24 @@ impl SipServer {
 // ---------------------------------------------------------------------------
 // Tests — the emitted `route` frame shape (recording CommandTransport).
 // ---------------------------------------------------------------------------
+
+/// How an accepted recording session is recorded. Every field is optional:
+/// unset, siphon's `srs:` configuration decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordingAccept {
+    /// A media profile in place of `srs.rtpengine_profile`.
+    pub profile: Option<String>,
+    /// The file format; unset is `wav`.
+    pub format: Option<crate::recording::RecordFormat>,
+    /// Opus target bitrate (`ogg_opus` only).
+    pub bitrate_bps: Option<u32>,
+    /// `Stereo` writes a two-stream session as one file, a participant per
+    /// channel (left the first `participantstreamassoc`'s); unset or `Mono`
+    /// is a file per stream.
+    pub channels: Option<crate::recording::RecordChannels>,
+    /// An absolute directory siphon writes the files to; it names them.
+    pub path: Option<String>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1751,6 +1795,34 @@ mod tests {
                 "{absent} should be absent: {args}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn accept_recording_sends_only_what_is_set() {
+        let recorder = Arc::new(RecordingTransport {
+            calls: Mutex::new(Vec::new()),
+            result: json!({ "state": "accepted" }),
+        });
+        let call = make_call(recorder.clone());
+        call.accept_recording(&RecordingAccept::default())
+            .await
+            .expect("accept ok");
+        call.accept_recording(&RecordingAccept {
+            format: Some(crate::recording::RecordFormat::OggOpus),
+            bitrate_bps: Some(24000),
+            channels: Some(crate::recording::RecordChannels::Stereo),
+            path: Some("/srv/tenant-a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("accept ok");
+        let recorded = lock(&recorder.calls).clone();
+        assert_eq!(recorded[0].verb, "accept");
+        assert_eq!(recorded[0].args, json!({}));
+        assert_eq!(
+            recorded[1].args,
+            json!({ "format": "ogg_opus", "bitrate_bps": 24000, "channels": "stereo", "path": "/srv/tenant-a" })
+        );
     }
 
     #[tokio::test]

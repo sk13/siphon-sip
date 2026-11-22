@@ -28,6 +28,11 @@ free-threaded-CPython attach from leaking (reaping a persistently-attached
 thread orphans ~2 MB of heap). Growth-on-demand restores the burst headroom that
 blocking handlers need; never-reaping keeps the no-leak property.
 
+The ceiling is never below the core. A `sync_pool_max` smaller than the core is
+raised to it and logged as a startup warning: on a 6-CPU node the core is 12, so
+`sync_pool_max: 8` alone still runs 12 workers. To cap the pool at 8, set
+`sync_pool_size: 8` and `sync_pool_max: 8`.
+
 > Why elastic: an earlier change moved inbound dispatch off tokio's elastic
 > `spawn_blocking` pool (which grew threads on demand) onto a **fixed** pool to
 > stop the heap leak — but that removed the burst valve. A blocking handler pins
@@ -234,6 +239,12 @@ Design accordingly:
   ring with the control plane's `ring` verb and then connect it with an anchored
   `answer` (see [the control-plane reference](reference/control-plane.md)).
 
+- **Never `select.select()`.** siphon raises its file limit far above 1024 at
+  startup, so a socket a script opens can get a descriptor number past
+  `FD_SETSIZE`, and `select.select()` raises `ValueError: filedescriptor out of
+  range in select()` on it. Use `selectors.DefaultSelector` (epoll) or
+  `asyncio`.
+
 ### Blocking calls must release the interpreter (free-threaded GC safety)
 
 On free-threaded CPython (3.14t) the cyclic GC performs a **stop-the-world**:
@@ -325,6 +336,149 @@ Extension crates should create their awaitables with
 `pyo3_async_runtimes::tokio::future_into_py` directly still completes on the
 blocking pool and sets up a Python thread state per call.
 
+### Direct dispatch (`script.direct_dispatch`)
+
+```yaml
+script:
+  direct_dispatch: on   # default: off
+```
+
+By default an `async def` handler that suspends runs as an asyncio task on a
+driver, and each `await` of a siphon API goes through an asyncio future: the
+Rust future finishes on tokio, a completion thread builds the value and calls
+`loop.call_soon_threadsafe`, and the driver's loop resumes the task. The task
+itself is created through `asyncio.run_coroutine_threadsafe` and reports back
+through a `concurrent.futures.Future`.
+
+With `direct_dispatch: on`, these handlers skip all of that while they await
+only siphon's own awaitables:
+
+- `@proxy.on_request` handlers;
+- the Diameter server handlers: `@diameter.on_request`, `@diameter.on_reply`
+  and `@diameter.on_request_completed`;
+- a handler called through `ScriptHandle::call_handler_with` / `call_handler`
+  (the handlers an extension registers under its own kind).
+
+Each driver thread has a native runner next to its event loop.
+The executor job that called the handler passes the coroutine to the runner
+of the driver with the fewest handlers in flight, and from then on that one
+thread owns it:
+
+- the runner steps the coroutine, with the handler's own `contextvars`
+  context entered and a task object in place as `asyncio.current_task()`;
+- an awaited siphon API registers the coroutine as its waiter and the step
+  ends;
+- the Rust future's completion, on a tokio worker, posts a wake to that
+  runner without touching the interpreter. The runner builds the Python value
+  and steps the coroutine again.
+
+No asyncio task or future is made, no completion thread is involved, and the
+executor only runs the job that calls the handler and the job that finishes
+the call. Continuations never wait in the executor queue.
+
+A handler is free to use asyncio at any point. The first time it awaits
+something that is not a siphon awaitable (`asyncio.sleep`, a task, a future
+from another library), or asks its task for something only a real task
+answers (`add_done_callback`, `result()`, being awaited), it is handed over: a
+real `asyncio.Task` is created on the same thread and continues the coroutine
+where it was. `asyncio.current_task()` is the same object before and after.
+The handler is then remembered and starts as a task from its next call, so the
+hand-over is paid once per handler, not per call. A script reload forgets.
+These do not need a task and keep a handler on the runner: `asyncio.timeout`
+and `asyncio.wait_for` around a siphon awaitable, `asyncio.create_task`,
+`loop.call_soon` / `call_later`, `task.cancel()`, `task.get_name()` (logging).
+
+What stays the same in both modes: return values and exceptions, context
+variables, `handler_timeout_secs` (the coroutine is cancelled once,
+`CancelledError` at its await, and the call fails with `TimeoutError`), and
+that an awaiting handler holds no executor worker.
+
+Two things a script can see differ while a handler is on the runner. It is
+not in `asyncio.all_tasks()`, because no asyncio task exists for it. And a
+reference to its task kept past the end of a handler that never became a real
+task answers `done()`, `cancelled()` and `get_name()`, but has no `result()`
+or `exception()` to give. Inside the handler, and for anything that asks the
+task while the handler runs, the task behaves as asyncio's does.
+
+Admission is bounded: a driver takes at most 4096 direct handlers in flight.
+A call that finds every driver full is refused at once, without running the
+handler, and answered as each kind sheds:
+
+| Handler | A refused call |
+|---|---|
+| `@proxy.on_request` | `503 Service Unavailable` with `Retry-After: 5` |
+| `@diameter.on_request` | `3004 DIAMETER_TOO_BUSY`, with the overload report a requester that advertised DOIC gets |
+| `call_handler_with` | `Err`, as a call that was never dispatched |
+
+Every refusal is counted in `siphon_runner_admission_rejected_total` and
+logged at most once every five seconds. Nothing waits for room. Only new work
+is refused: once a request's first handler was admitted, the handlers that
+follow it (a second `@proxy.on_request` handler after the first one's await,
+`@diameter.on_reply`, `@diameter.on_request_completed`) always get a place,
+because the request has been accepted and has to be finished.
+
+The work after a handler (the SIP reply or relay, the Diameter answer) runs as
+one executor job per call, however many awaits the handler made.
+
+#### Several awaits at once: `tasks.gather`
+
+```python
+from siphon import diameter, tasks
+
+@diameter.on_request("ULR")
+async def on_update_location(request):
+    profile, vectors = await tasks.gather(
+        load_profile(request),                    # a coroutine of the script
+        diameter.send_request(vector_request()),  # a siphon awaitable
+    )
+    return build_answer(request, profile, vectors)
+```
+
+`asyncio.gather` wraps each coroutine in an asyncio task, so a handler that
+calls it is handed to asyncio and starts as a task from then on. On a handler
+that gathers on every request, that gives back all of what the switch saves.
+`tasks.gather(*awaitables, return_exceptions=False)` runs its arguments on the
+runner instead:
+
+- a coroutine becomes a second entry on the same driver thread, stepped by the
+  same runner, with its own task object and a copy of the handler's context;
+- a siphon awaitable is waited on as it is;
+- anything else `await` accepts (an asyncio future, a task) is awaited by a
+  small coroutine, which is handed to an asyncio task of its own. The handler
+  that gathered it stays on the runner. So does the handler of a coroutine
+  argument that uses asyncio: only that coroutine becomes a task.
+
+The result is the list of results in argument order. It differs from
+`asyncio.gather` in one way, on purpose: **when an argument raises, the others
+are cancelled** before the exception reaches the handler (coroutines get
+`CancelledError` at their await, a siphon awaitable's request is dropped).
+`asyncio.gather` leaves them running with nobody to collect them. With
+`return_exceptions=True` nothing is cancelled and an exception is that
+argument's result. Cancelling the handler, or its timeout, cancels every
+argument still running. On the runner nothing gathered outlives its handler: a
+handler that returns with arguments still running has them cancelled, and a
+coroutine that ignores the cancellation is closed. The exception is an
+argument that uses asyncio and so became an asyncio task: it is cancelled as a
+task is, and one that ignores the cancellation runs until it ends by itself.
+
+Where no runner steps the caller (the switch is off, the handler runs as an
+asyncio task, or the caller is a task the handler created), `tasks.gather` is
+`asyncio.gather` over asyncio tasks with the same cancel-on-failure rule, so a
+script behaves the same in every mode. A coroutine argument then starts at the
+handler's next await rather than at once. Await the gather in the handler that
+made it.
+
+A driver loop with a task factory set (`loop.set_task_factory`) starts every
+handler as a task, as with the switch off.
+
+The switch does not affect the handler kinds that hold their worker while a
+coroutine runs (`@proxy.on_reply` / `on_failure` callbacks, B2BUA handlers,
+`@diameter.on_inbound_cer`, timers, SBI callbacks, RTPEngine events), nor any
+`def` handler: the synchronous path is the same code with the switch on or
+off. At startup the server drives one handler through a direct step, an await
+and a hand-over; if any of it misbehaves on the running interpreter the switch
+stays off and the log says so.
+
 ## Backpressure & liveness guarantees
 
 Beyond elasticity, the pool is defended on three more fronts so a misbehaving
@@ -391,7 +545,7 @@ handler degrades gracefully instead of taking the node down silently:
      I/O driver all turn;
    - tokio's per-worker park counters: more than half of the workers stuck in
      one poll trips, before the last one goes;
-   - a thread that attaches to the interpreter and detaches every second, which
+   - a thread that attaches to the interpreter and detaches every 10 ms, which
      cannot complete while a garbage collection's stop-the-world never ends;
    - the timer sweep, which drives every SIP transaction timer, stamping each
      turn of its Rust part (which never waits for the executor, so a deep
@@ -399,9 +553,12 @@ handler degrades gracefully instead of taking the node down silently:
 
    Any of them owed for `script.process_stall_abort_secs` (default 30 s; `0`
    disables it, independently of `handler_stall_abort_secs`) writes one line
-   to stderr and aborts. The probe's attach wait is published as
-   `siphon_interpreter_attach_wait_ms`, so a stop-the-world held open for a
-   second or two, far too short to abort over, still shows.
+   to stderr and aborts. The probe's attach waits are published as the
+   `siphon_interpreter_attach_wait_seconds` histogram (and the longest of the
+   last second as `siphon_interpreter_attach_wait_ms`), so a stop-the-world
+   held open for milliseconds, far too short to abort over, still shows. The
+   probe runs with `process_stall_abort_secs: 0` as well; only the abort is
+   off then.
 
 ### Never block while attached
 
@@ -433,7 +590,8 @@ siphon keeps every such wait detached:
   that can reach a script run as one executor job at a time.
 - `siphon_pyexec_queue_wait_ms` reads how long the job a worker last took had
   waited in the queue: under a backlog, the age of the oldest job. Past 5 s it
-  is logged as overload.
+  is logged as overload. `siphon_pyexec_queue_wait_seconds` is the same wait
+  for every job, as a histogram.
 - The request's action runs on a copy of the request, not under its lock, so a
   script task still holding the request never waits for that lock attached.
 - The proxy session's relay callbacks are shared, so the response path copies
@@ -451,10 +609,135 @@ siphon keeps every such wait detached:
 | `siphon_pyexec_jobs_shed_total` | jobs dropped because the queue was full |
 | `siphon_pyexec_stale_requests_shed_total{method}` | initial requests answered 503 without the script because they queued past the 8 s budget |
 | `siphon_async_coroutines_pending` | `async def` handler coroutines on a driver, not yet settled |
-| `siphon_interpreter_attach_wait_ms` | how long the liveness probe's last attach to the interpreter waited |
+| `siphon_runner_admission_rejected_total` | requests and calls refused with `script.direct_dispatch: on` because every driver had its limit of handlers in flight (answered 503, 3004 or `Err`) |
+| `siphon_pyexec_queue_wait_ms` | how long the job a worker last took had waited in the queue; 0 with the queue empty |
+| `siphon_pyexec_queue_wait_seconds` | histogram: how long each job waited in the queue before a worker took it (buckets 100 µs to 13 s) |
+| `siphon_interpreter_attach_wait_seconds` | histogram: how long each attach of the liveness probe waited; one sample every 10 ms (buckets 100 µs to 3.3 s) |
+| `siphon_interpreter_attach_wait_ms` | the longest of those waits in the last completed one-second window |
+| `siphon_python_gc_pause_seconds{generation}` | histogram: wall time of each Python garbage collection (buckets 100 µs to 3.3 s) |
+| `siphon_python_gc_collections_total{generation}` | Python garbage collections completed |
+| `siphon_python_gc_collected_total{generation}` | unreachable objects those collections freed |
+| `siphon_python_gc_uncollectable_total{generation}` | unreachable objects they found and could not free; above 0 is a leak |
+| `siphon_python_gc_young_objects` | `gc.get_count()[0]`, read once a second: container objects allocated minus freed since the collector last looked |
+| `siphon_python_gc_frozen_objects` | objects `script.gc.freeze_after_load` took out of every later collection; set once at startup, 0 without it |
 | `siphon_blocking_waits_in_flight` | threads parked right now in a blocking wait through siphon's released helpers; stuck high means a slow backend or a hang |
 | `siphon_blocking_waits_total` | blocking waits started through those helpers |
 | `siphon_auth_ha1_cache_hits_total` | HTTP-auth lookups served from cache |
+
+Reading the interpreter metrics:
+
+- **Attach wait** is what every thread that wants the interpreter waits: a
+  stop-the-world of any kind on a free-threaded build, the GIL on a GIL build.
+  The probe takes one sample every 10 ms, so a stall shows as a single
+  observation about as long as what was left of it, among a hundred idle
+  samples a second. Read the upper buckets
+  (`siphon_interpreter_attach_wait_seconds_bucket{le="0.0512"}` against
+  `_count`), not a quantile. A stall shorter than 10 ms can fall between two
+  samples.
+- **GC pause** is timed from the collector's `start` callback to its `stop`
+  callback on the collecting thread. That is the whole collection: the
+  stop-the-world phases, then finalizers and the freeing of the garbage, which
+  run with the other threads resumed. It is an upper bound on the pause, not
+  the pause. A stop-the-world that is not a collection is not in it; the
+  attach wait is where that shows.
+- **`generation`** is the generation the collection was asked for. A
+  free-threaded interpreter scans the whole heap every time: its automatic
+  collections report `0`, `gc.collect()` reports `2`.
+- **Collected** is the collector's own count. With `gc.DEBUG_SAVEALL` set it
+  counts objects it then keeps in `gc.garbage`. **Uncollectable** counts
+  unreachable objects with a legacy finalizer, which it also keeps.
+- **Collected** over **collections** is what a collection is worth. A node
+  whose collections each take tens of milliseconds and free a few hundred
+  objects is paying for the walk, not for the garbage: raise
+  `script.gc.threshold`. Objects freed by their reference count never reach
+  the collector and are in neither counter.
+- **Young objects** is not the size of the heap. CPython 3.14 does not expose
+  how many objects the collector tracks without a walk of the heap
+  (`gc.get_objects()` builds a list of all of them), so siphon does not
+  publish it. The young count goes back to 0 at every collection and, on a
+  free-threaded build, every time a collection is considered and put off; a
+  thread reports its allocations in batches of 512. Read it as how fast
+  container objects pile up between collections. The one exact reading of the
+  heap is `siphon_python_gc_frozen_objects`, with the freeze on.
+
+## Tuning the garbage collector (`script.gc`)
+
+On a free-threaded interpreter every collection stops every thread and walks
+the whole heap, so a collection takes as long as the heap is large, whatever
+it frees: about 35 ms for 2 million tracked objects on 3.14.2t. Most of those
+objects were built at startup (the standard library, the script's modules, its
+tables) and are never freed. Both keys default to leaving CPython alone.
+
+```yaml
+script:
+  gc:
+    freeze_after_load: true
+    threshold: 50000
+```
+
+The line numbers below are in CPython 3.14.2, `Python/gc_free_threading.c`
+unless another file is named.
+
+**`threshold`** is `gc.set_threshold(threshold)`. It sets the first of
+CPython's three thresholds and leaves the other two (`Modules/gcmodule.c` line
+162); the default is 2000 (line 1588). On a free-threaded build an automatic
+collection is considered when the young count exceeds the threshold (line
+2091) and is at least a quarter of the unfrozen objects that survived the last
+collection (line 2099). It then runs when either
+
+- the young counts set aside since the last collection exceed 40 times the
+  threshold (line 2057), or
+- the process's RSS plus swap has grown since the last collection by more than
+  a tenth, and by more than 128 KiB (lines 2066-2068).
+
+Otherwise the young count is set aside and starts again from 0 (lines
+2077-2079). So the threshold is the floor under which nothing is considered,
+and 40 times it is what must have been set aside before a node whose memory is
+steady collects anyway: 80,000 with the default, 2 million with
+`threshold: 50000`. Neither is an interval. The quarter-of-survivors rule
+comes first, so an unfrozen heap of 2 million objects is not considered before
+500,000 are new, whatever the threshold. The cost of a higher threshold is
+that cyclic garbage waits longer to be freed, so RSS between collections is
+higher by what those cycles hold; the RSS rule still collects on real growth.
+`0` is refused at startup (it turns automatic collection off, line 2091, and
+cycles are then freed only by an explicit `gc.collect()`), and so is anything
+above 53687091, where `threshold * 40` overflows a C `int`.
+
+**`freeze_after_load`** runs one full collection and then `gc.freeze()` when
+the script has loaded and the extensions have started, and logs the number of
+objects frozen. A frozen object is still stepped over in the heap walk, but it
+is dropped before any traversal or reference-count work (`op_from_block`,
+lines 360-374), and the pass that marks everything reachable from the roots is
+skipped (lines 2184-2190). Measured on 3.14.2t with 2.1 million tracked
+objects, a full collection went from 35 ms to 17 ms: the walk remains, the
+work per object goes. (On a GIL build the same heap went from 236 ms to under
+0.1 ms, since frozen objects leave the generations altogether.)
+
+Three things to know before turning it on:
+
+- **A frozen cycle is never freed.** Frozen objects are not examined again, so
+  objects alive at startup that later become cyclic garbage stay allocated.
+  Objects freed by their reference count are freed as before.
+- **The freeze happens once, not on a reload.** A reload replaces the script's
+  modules; the copy frozen at startup stays allocated after the first reload,
+  a one-off cost of the size of the script's own module-level objects. Modules
+  built by a reload are not frozen and are collected when the next reload
+  replaces them, so this does not grow per reload. Freezing again on each
+  reload would strand one copy per reload and would freeze whatever calls
+  were in flight.
+- **Alone, it makes collections more frequent.** The quarter-of-survivors rule
+  counts unfrozen objects only (line 1214). An unfrozen heap of 2 million
+  objects keeps the collector quiet until 500,000 objects are new; frozen, it
+  no longer does, and the threshold rules above decide alone. Churning 3
+  million cyclic objects over a heap of 2.1 million on 3.14.2t took 2
+  collections unfrozen, 24 with the freeze alone (shorter each, three times
+  the pause in total), and 1 with the freeze and `threshold: 500000`. So set
+  `threshold` with the freeze: around a quarter of
+  `siphon_python_gc_frozen_objects` restores the floor the frozen heap used
+  to give. siphon warns at startup when the freeze is on without a threshold.
+
+Check the effect on `siphon_python_gc_pause_seconds` and on the upper buckets
+of `siphon_interpreter_attach_wait_seconds`.
 
 **Alert on**: a sustained `rate(siphon_pyexec_jobs_shed_total)` > 0, or
 `siphon_pyexec_pool_size == siphon_pyexec_pool_max` with

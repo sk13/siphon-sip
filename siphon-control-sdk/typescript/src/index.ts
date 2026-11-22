@@ -142,6 +142,7 @@ export {
 export type {
   AppEvent,
   AppEventHandler,
+  ReconnectHandler,
   CallEvent,
   CallHandler,
   DialTarget,
@@ -151,6 +152,7 @@ export type {
   RecordDirection,
   RecordChannels,
   RecordFormat,
+  RecordingAcceptOptions,
   RecordOptions,
   Recording,
   OriginateMedia,

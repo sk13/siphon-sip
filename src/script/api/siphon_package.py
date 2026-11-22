@@ -169,11 +169,22 @@ class _B2buaNamespace:
         normal handler, and is cross-worker safe (no reliance on a stashed
         ``call`` object).
 
+        A leg placed with ``b2bua.originate()`` that has not been answered is
+        ended with a CANCEL of its INVITE instead (RFC 3261 section 9.1): at
+        once if it is ringing, on its first provisional response if it has
+        sent none yet, and not at all if the INVITE times out first. The 487
+        is ACKed, and an answer that crosses the CANCEL is ACKed and released
+        with a BYE. The leg is over for the script when this returns, and no
+        handler runs for it (no ``@b2bua.on_failure``, no ``@b2bua.on_answer``
+        for a crossing answer).
+
         Args:
             call_id: the SIP Call-ID of the call to end (e.g. the ``call_id``
-                delivered to an ``@rtpengine.on_dtmf`` handler).
+                delivered to an ``@rtpengine.on_dtmf`` handler, or the one
+                ``b2bua.originate()`` returned).
             reason: free-text hangup reason, carried as an RFC 3326
                 ``Reason: Q.850;cause=16`` header on the BYE and into the CDR.
+                A CANCEL carries no Reason.
 
         Returns:
             bool: True if a matching call was found and torn down, False if the
@@ -600,36 +611,68 @@ class _B2buaNamespace:
             return None
         return control.session_sdp(call_id, leg)
 
-    def reoffer(self, call_id, sdp=None, leg="caller", timeout_ms=32000):
+    def reoffer(self, call_id, sdp=None, leg="caller", timeout_ms=32000,
+                body=None, content_type=None, headers=None):
         """Re-offer one party of a call by its SIP Call-ID: a re-INVITE in the
         caller's dialog (on a call siphon answered itself, its only dialog), or
         with ``leg="callee"`` in the answered callee's, carrying ``sdp``, or the
         session in force toward that party when ``sdp`` is ``None``. siphon puts
-        its own ``o=`` on it. The other party is told nothing, and neither is
-        the media engine where the call is anchored: the party's answer to the
-        session in force does not move the media.
+        its own ``o=`` on ``sdp``; the session in force keeps the ``o=`` it was
+        sent with. Either goes out at the dialog's next ``o=`` version
+        (RFC 3264 §8). The other party is told nothing.
 
         For telling a party something about the session it did not ask about:
-        RFC 7866's ``a=record``, when a recording starts or stops on its own.
+        RFC 7866's ``a=record`` when a recording starts or stops on its own, or
+        a change that is not in the media at all, such as a call's priority,
+        carried in ``headers`` and ``body``.
+
+        ``body`` with its ``content_type`` is sent with the offer (RFC 5621
+        §3): a single part of any type as the second part of a
+        ``multipart/mixed`` body after the SDP; a ``multipart/*`` body without
+        an ``application/sdp`` part with the SDP part put first under its own
+        boundary. A ``multipart/*`` body with an SDP part, or an
+        ``application/sdp`` body, is the offer itself, as ``sdp`` is.
+
+        ``headers`` is added to the re-INVITE, in its order. The headers
+        siphon writes on it are refused: ``Via``, ``From``, ``To``,
+        ``Call-ID``, ``CSeq``, ``Max-Forwards``, ``Contact``, ``Route``,
+        ``Record-Route``, ``Content-Length``, ``Content-Type``, ``Require``,
+        ``Supported``, ``Session-Expires``, ``Min-SE``, ``RAck``, ``RSeq`` and
+        ``User-Agent``.
+
+        With no ``sdp``, on a call the media engine answered itself, an answer
+        that changes the party's media is given to the engine. Otherwise the
+        engine is told nothing.
+
+        A ``491`` (RFC 3261 §14.1), from the party or because an INVITE toward
+        it was already in progress, is waited out and the re-INVITE sent
+        again, up to three times within ``timeout_ms``.
 
         Returns:
-            An awaitable of the final status code (int), ``491`` without
-            anything sent when an INVITE toward that party is already in
-            progress (wait and send again), or ``None`` when no final response
-            arrives within ``timeout_ms``.
+            An awaitable of the final status code (int), ``491`` when the
+            glare outlasted the retries or the time left, or ``None`` when no
+            final response arrives within ``timeout_ms``.
 
         Raises:
-            ValueError: the call is unknown (``not_found``), or the party's
+            ValueError: the call is unknown (``not_found``), the party's
                 dialog is not established or was never sent a session
-                (``invalid_state``).
+                (``invalid_state``), a header siphon writes, ``body`` without
+                ``content_type`` or the reverse, an empty ``body``, an offer
+                given both in ``sdp`` and in the body, or a ``multipart/*``
+                body without a ``boundary`` or a part delimited by it.
+            TypeError: a header name or value that is not a ``str``.
 
         Usage:
             status = await b2bua.reoffer(call_id, sdp=session + "a=record:off\\r\\n")
+            status = await b2bua.reoffer(
+                call_id, body=service_info_xml,
+                content_type="application/vnd.example.info+xml",
+                headers={"Resource-Priority": "example.0"})
         """
         control = object.__getattribute__(self, "__dict__").get("_control")
         if control is None:
             raise ValueError("b2bua.reoffer(): not_found: no B2BUA running")
-        return control.reoffer(call_id, sdp, leg, timeout_ms)
+        return control.reoffer(call_id, sdp, leg, timeout_ms, body, content_type, headers)
 
     def replace_peer(
         self,
@@ -797,6 +840,39 @@ class _B2buaNamespace:
         return fn
 
     @staticmethod
+    def on_originate_progress(fn):
+        """Register handler for the provisional responses of a call the
+        script placed with ``b2bua.originate()``.
+
+        Called as ``fn(call_id, code, reason, reply)`` for each 101-199 the
+        called party sends on that leg: a ``180 Ringing``, a ``183`` with or
+        without SDP. ``call_id`` is the Call-ID ``originate()`` returned,
+        ``reply`` the response itself, to read (``reply.get_header()``,
+        ``reply.body``): nothing relays it, so changing it does nothing.
+        Not called for a ``100 Trying``, which is hop by hop.
+
+        Once per response, in the order they arrive, and before
+        ``on_answer``. A provisional sent reliably (RFC 3262) has been
+        PRACKed by siphon when the handler runs, and its retransmissions
+        run nothing. ``on_provisional`` and ``on_early_media`` are for a
+        callee's provisionals relayed to a caller and do not run for these.
+
+        A script that holds a caller while it rings the called party this
+        way tells the caller itself:
+
+        Usage:
+            @b2bua.on_originate_progress
+            def ringing(call_id, code, reason, reply):
+                if code == 180:
+                    held = waiting.get(call_id)
+                    if held is not None:
+                        held.progress(180, "Ringing")
+        """
+        is_async = _asyncio.iscoroutinefunction(fn)
+        _registry.register("b2bua.on_originate_progress", None, fn, is_async)
+        return fn
+
+    @staticmethod
     def on_answer(fn):
         """Register handler for call answered (200 OK on B leg)."""
         is_async = _asyncio.iscoroutinefunction(fn)
@@ -826,26 +902,31 @@ class _B2buaNamespace:
 
     @staticmethod
     def on_reoffer(fn):
-        """Register handler for an in-dialog offer on a bridged call.
+        """Register handler for an in-dialog offer on a call.
 
         Called with ``(call, offer)`` when either party sends a re-INVITE or
-        an UPDATE (RFC 3311, the early-dialog UPDATE included) that siphon
-        would relay to the other party, before it is relayed. ``offer`` is a
+        an UPDATE (RFC 3311, the early-dialog UPDATE included), before siphon
+        relays or answers it: on a bridged call, on a call siphon answered
+        itself (``call.answer()`` with the media engine, a conference seat),
+        and on a leg the script placed with ``b2bua.originate()``. ``offer`` is a
         ``Reoffer``: ``offer.side`` says who sent it, ``offer.sdp`` is the
         offer, ``offer.request`` the request for its headers, and
         ``offer.kind`` reads it against the session in force (``"hold"``,
         ``"resume"``, ``"refresh"``, ``"change"``).
 
         The handler decides what happens to it: nothing relays it, as
-        without the hook; ``offer.reject(code, reason)`` refuses it;
-        ``offer.answer(sdp=None)`` answers it here and relays nothing, so
-        the other party can be put on an announcement. Every request is
-        answered: a handler that raises (or an async one that times out)
-        decides nothing, and the offer is relayed.
+        without the hook; ``offer.reject(code, reason, body=None,
+        content_type=None, headers=None)`` refuses it, with a body and
+        headers (``Warning``) that say why; ``offer.answer(sdp=None)``
+        answers it here and relays nothing, so the other party can be put on
+        an announcement. Every request is answered: a handler that raises (or
+        an async one that times out) decides nothing, and the offer is
+        relayed.
 
         Not called for a 491 siphon answers to a crossing offer
-        (RFC 3261 §14.1), nor on a call siphon itself answered or one a
-        controller bridged.
+        (RFC 3261 §14.1), nor on the legs of a controller bridge
+        (``b2bua.bridge()``, a control-plane ``dial`` that bridges), whose
+        offers siphon relays between the two calls itself.
 
         Usage:
             @b2bua.on_reoffer
@@ -1762,6 +1843,11 @@ class _SbiNamespace:
             events: PCF events to subscribe to (``AfEvent`` names such as
                 ``"FAILED_RESOURCES_ALLOCATION"``), each with ``notifMethod``
                 ``EVENT_DETECTION``.  Requires ``notif_uri``.
+            mcptt_id: ``mcpttId``, marking an MCPTT session (``"mcpttp"`` or
+                ``"mcpttq"``, the Resource-Priority namespace).
+            mc_video_id: ``mcVideoId``, the same for an MCVideo session.
+            res_prio: ``resPrio``: an int from 0 (lowest) to 15 (highest),
+                sent as ``PRIO_<n+1>``, or ``"PRIO_1"`` to ``"PRIO_16"``.
 
         Returns:
             Dict with ``app_session_id``, ``authorized`` and
@@ -1769,7 +1855,8 @@ class _SbiNamespace:
 
         Raises:
             ValueError: neither ``notif_uri`` nor ``sbi.notif_uri`` is set
-                (``notifUri`` is required on a create), or ``events`` is empty.
+                (``notifUri`` is required on a create), ``events`` is empty,
+                or ``res_prio`` is out of range.
         """
         inner = self.__dict__.get("_inner")
         if inner is None:
@@ -1809,12 +1896,16 @@ class _SbiNamespace:
                 subscription and leaves the PCF's untouched.
             notif_uri: new callback base for the subscription; only sent
                 with ``events``.
+            mcptt_id, mc_video_id, res_prio: as in ``create_session``, for the
+                priority adjustment of a mission critical session.  ``None``
+                leaves the member out of the merge patch.
 
         Returns:
             Dict with ``app_session_id`` and ``authorized``, or None.
 
         Raises:
-            ValueError: ``events`` is empty, or ``notif_uri`` without ``events``.
+            ValueError: ``events`` is empty, ``notif_uri`` without ``events``,
+                or ``res_prio`` is out of range.
         """
         inner = self.__dict__.get("_inner")
         if inner is None:

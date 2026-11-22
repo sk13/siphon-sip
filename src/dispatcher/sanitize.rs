@@ -517,6 +517,59 @@ pub(super) fn sdp_in_body(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
     crate::media::body::sdp_from_body(content_type, body).ok()
 }
 
+/// Give the `o=` line of `body` the `<sess-version>` `version` and leave the
+/// rest of it as it is: the session in force toward a party, offered to it
+/// again. RFC 3264 §8 has the `o=` of a new offer identical to the previous
+/// SDP's but for the version, so the username, session id and address the
+/// party was last sent stay, whoever wrote them (siphon, a script, the media
+/// engine). A malformed `o=` line (not the six fields of RFC 8866 §5.2) is
+/// left untouched.
+pub(super) fn advance_sdp_version(body: &mut Vec<u8>, version: u64) {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return;
+    };
+    let mut result = String::with_capacity(text.len() + 4);
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let fields: Vec<&str> = line
+            .strip_prefix("o=")
+            .map(|rest| rest.trim_end_matches(['\r', '\n']).split(' ').collect())
+            .unwrap_or_default();
+        if fields.len() == 6 && !changed {
+            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            result.push_str(&format!(
+                "o={} {} {version} {} {} {}{ending}",
+                fields[0], fields[1], fields[3], fields[4], fields[5]
+            ));
+            changed = true;
+        } else {
+            result.push_str(line);
+        }
+    }
+    if changed {
+        *body = result.into_bytes();
+    }
+}
+
+/// The session description `message` brings as its sender's own, to keep as
+/// that party's (`Leg::last_sdp`): the body under `application/sdp`, or the
+/// SDP part of a `multipart/*` body, where the offer rides beside parts SIP
+/// does not interpret (RFC 5621 §3). `None` when it brings none, which leaves
+/// the session as it was: no body, a multipart body with no SDP part, or a
+/// body of another type (a service's own document in an UPDATE, say). A body
+/// with no `Content-Type` at all is taken for the SDP it has always been
+/// taken for.
+pub(super) fn description_given(message: &SipMessage) -> Option<Vec<u8>> {
+    if message.body.is_empty() {
+        return None;
+    }
+    let content_type = message_content_type(message);
+    if content_type.trim().is_empty() || crate::media::body::is_sdp(content_type) {
+        return Some(message.body.clone());
+    }
+    crate::media::body::sdp_from_body(content_type, &message.body).ok()
+}
+
 /// Record a body's session description as the one siphon has in force on a
 /// leg's dialog (`Dialog::last_sent_sdp`), the A-leg or the winning B-leg: the
 /// answer siphon just sent that leg, or an offer the leg just accepted. A body
@@ -563,34 +616,4 @@ pub(super) fn sdp_origin_identity(sdp: &[u8]) -> Option<(u64, u64)> {
         return None;
     }
     Some((fields[1].parse().ok()?, fields[2].parse().ok()?))
-}
-
-/// Flip SDP direction attributes for an SRS answer.
-///
-/// The SRC offers `a=sendonly` (it sends forked media to the SRS).  The SRS
-/// answer must mirror this as `a=recvonly` (RFC 3264 §5: answerer reverses
-/// the direction).  RTPEngine's `offer` response preserves the offer direction,
-/// so we flip it before placing the SDP in the 200 OK.
-pub(super) fn fix_srs_answer_sdp_direction(body: &mut Vec<u8>) {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return;
-    };
-    // Quick check: nothing to do if no direction attributes.
-    if !text.contains("a=sendonly") && !text.contains("a=recvonly") {
-        return;
-    }
-    let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "a=sendonly" {
-            result.push_str("a=recvonly");
-            result.push_str(&line[trimmed.len()..]);
-        } else if trimmed == "a=recvonly" {
-            result.push_str("a=sendonly");
-            result.push_str(&line[trimmed.len()..]);
-        } else {
-            result.push_str(line);
-        }
-    }
-    *body = result.into_bytes();
 }

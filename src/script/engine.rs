@@ -75,6 +75,9 @@ pub enum HandlerKind {
     B2buaProvisional,
     /// `@b2bua.on_early_media` — provisional response with SDP (183/180).
     B2buaEarlyMedia,
+    /// `@b2bua.on_originate_progress`: every provisional response (101-199)
+    /// to the INVITE of a call the script placed with `b2bua.originate()`.
+    B2buaOriginateProgress,
     /// `@b2bua.on_answer`
     B2buaAnswer,
     /// `@b2bua.on_failure`
@@ -344,6 +347,14 @@ pub struct ScriptState {
 // Script engine
 // ---------------------------------------------------------------------------
 
+/// Initialise the interpreter and what siphon installs in it once for the life
+/// of the process. A no-op once done, so every engine calls it and a reload,
+/// which builds no engine, never does.
+fn initialize_interpreter() {
+    Python::initialize();
+    super::gc_metrics::install();
+}
+
 /// The script engine manages Python initialisation, script compilation,
 /// hot-reload watching, and the handler registry.
 pub struct ScriptEngine {
@@ -380,7 +391,7 @@ impl ScriptEngine {
         }
 
         // Initialise the free-threaded Python interpreter (no-op if already done).
-        Python::initialize();
+        initialize_interpreter();
 
         let include_paths: Vec<PathBuf> = config.include_paths.iter().map(PathBuf::from).collect();
 
@@ -411,7 +422,7 @@ impl ScriptEngine {
         let script_path = PathBuf::from(EMBEDDED_SCRIPT_PATH);
 
         // Initialise the free-threaded Python interpreter (no-op if already done).
-        Python::initialize();
+        initialize_interpreter();
 
         let state = Self::compile_source_standalone(&script_path, source)?;
 
@@ -435,7 +446,7 @@ impl ScriptEngine {
     pub fn new_from_bytecode(pyc: &[u8]) -> Result<Self> {
         let script_path = PathBuf::from(EMBEDDED_SCRIPT_PATH);
 
-        Python::initialize();
+        initialize_interpreter();
 
         let state = Self::load_bytecode(&script_path, pyc)?;
 
@@ -479,6 +490,8 @@ impl ScriptEngine {
                 self.state.store(Arc::new(new_state));
                 // The verdicts describe code objects this reload replaced.
                 inline_dispatch::clear_inline_verdicts();
+                // And which handlers use asyncio: the callables are new.
+                crate::script::runner::clear_demoted();
                 self.restart_timers();
                 Ok(())
             }
@@ -1105,6 +1118,7 @@ fn extract_handlers(python: Python<'_>, registry: &Bound<'_, PyAny>) -> Result<V
             }
             "b2bua.on_provisional" => HandlerKind::B2buaProvisional,
             "b2bua.on_early_media" => HandlerKind::B2buaEarlyMedia,
+            "b2bua.on_originate_progress" => HandlerKind::B2buaOriginateProgress,
             "b2bua.on_answer" => HandlerKind::B2buaAnswer,
             "b2bua.on_failure" => HandlerKind::B2buaFailure,
             "b2bua.on_bye" => HandlerKind::B2buaBye,
@@ -1656,6 +1670,8 @@ mod tests {
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         };
         let engine = ScriptEngine::new(&config).expect("initial load");
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "v1");
@@ -1724,6 +1740,8 @@ mod tests {
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         };
         let engine = Arc::new(ScriptEngine::new(&config).expect("initial load"));
         (dir, engine, imported, stranger)
@@ -2182,6 +2200,30 @@ async def on_provisional(call, reply):
     }
 
     #[test]
+    fn b2bua_on_originate_progress_decorator_registers_handler() {
+        let source = r#"
+from siphon import b2bua
+
+@b2bua.on_originate_progress
+def ringing(call_id, code, reason, reply):
+    pass
+"#;
+        let state = compile_temp_script(source).unwrap();
+        assert_eq!(state.handlers.len(), 1);
+        assert_eq!(state.handlers[0].kind, HandlerKind::B2buaOriginateProgress);
+        assert!(!state.handlers[0].is_async);
+        assert_eq!(
+            state
+                .handlers_for(&HandlerKind::B2buaOriginateProgress)
+                .len(),
+            1
+        );
+        assert!(state
+            .handlers_for(&HandlerKind::B2buaProvisional)
+            .is_empty());
+    }
+
+    #[test]
     fn registrar_on_change_decorator_registers_handler() {
         let source = r#"
 from siphon import registrar
@@ -2532,6 +2574,8 @@ async def route(request):
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         };
         let result = ScriptEngine::new(&config);
         assert!(result.is_err());
@@ -2560,6 +2604,8 @@ def route(request):
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         };
         let engine = ScriptEngine::new(&config).unwrap();
         assert_eq!(engine.state().handlers.len(), 1);
@@ -2606,6 +2652,8 @@ def route(request):
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         };
         let engine = ScriptEngine::new(&config).unwrap();
         assert_eq!(engine.state().handlers.len(), 1);
@@ -2631,6 +2679,8 @@ def route(request):
             handler_timeout_secs: None,
             executor_queue_capacity: 1024,
             include_paths: Vec::new(),
+            direct_dispatch: Default::default(),
+            gc: Default::default(),
         }
     }
 
@@ -4559,6 +4609,8 @@ mod async_runner_tests {
             let success = Arc::clone(&success);
             handles.push(tokio::spawn(async move {
                 tokio::task::spawn_blocking(move || {
+                    // On this blocking thread, not across an await.
+                    let _serial = crate::script::async_pool::pool_test_guard();
                     Python::attach(|python| {
                         let coro = factory.bind(python).call0().unwrap();
                         run_coroutine(python, &coro)

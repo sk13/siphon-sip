@@ -106,6 +106,11 @@ export interface HelloResult {
   app: string;
   protocol: number;
   subprotocol: string;
+  /**
+   * The boot epoch of the siphon-sip process that answered: new at every start.
+   * Absent from a server that predates it, `null` without a registrar.
+   */
+  instance_epoch?: string | null;
 }
 
 /** One channel in a `resync` reply — the id triple plus its state + vars. */
@@ -238,6 +243,13 @@ export const SipVerb = {
   RecordStart: "record_start",
   /** Stop one recording by id, or every recording on the call. */
   RecordStop: "record_stop",
+  /**
+   * Accept a recording session (a channel whose `StasisStart` has
+   * `kind: "siprec"`): siphon answers the recording client 200 and records each
+   * stream. {@link SipVerb.Reject} refuses one; neither within the handoff
+   * deadline refuses it `503`.
+   */
+  Accept: "accept",
 } as const;
 
 /** A value of {@link SipVerb}. */

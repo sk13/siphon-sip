@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tracing::{error, info, warn};
 
 use crate::diameter::transport::DiameterStream;
@@ -205,7 +205,10 @@ pub struct DiameterPeer {
     /// Connection lifecycle state (see [`PeerState`]).
     state: Arc<AtomicU8>,
     /// Shutdown signal
-    shutdown: Arc<Notify>,
+    /// Latched: a shutdown asked for while a task is between two awaits (or
+    /// before it first polls) is still seen. A `Notify::notify_waiters` is not,
+    /// and a lost one left the connection open until the peer closed it.
+    shutdown: Arc<watch::Sender<bool>>,
     /// The other end's Origin-Host and Origin-Realm, from its CER (an
     /// accepted connection) or its CEA (a connection this node dialled).
     remote: OnceLock<(String, String)>,
@@ -592,13 +595,14 @@ impl DiameterPeer {
 
     /// Shutdown the peer connection.
     pub fn shutdown(&self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.send_replace(true);
     }
 
     /// Create a peer handle for unit testing (no background tasks). Starts in
     /// the `Open` state so manager/pool tests treat it as live; flip with
-    /// [`DiameterPeer::set_state_for_test`].
-    #[cfg(test)]
+    /// [`DiameterPeer::set_state_for_test`]. What it sends goes to `write_tx`
+    /// and nothing answers: also the peer of
+    /// [`NativeHarness`](crate::diameter::native::NativeHarness).
     pub fn new_for_test(config: PeerConfig, write_tx: mpsc::Sender<Vec<u8>>) -> Self {
         let reopen_watchdog_answers = config.lifecycle.reopen_watchdog_answers;
         Self {
@@ -610,7 +614,7 @@ impl DiameterPeer {
             session_counter: Arc::new(AtomicU32::new(1)),
             session_high: session_high_seed(),
             state: Arc::new(AtomicU8::new(PeerState::Open.as_u8())),
-            shutdown: Arc::new(Notify::new()),
+            shutdown: Arc::new(watch::channel(false).0),
             remote: OnceLock::new(),
             remote_disconnect_cause: Arc::new(AtomicU32::new(NO_DISCONNECT_CAUSE)),
             disconnecting: AtomicBool::new(false),
@@ -651,6 +655,27 @@ fn encode_application_ids(avps: &mut Vec<u8>, application_ids: &[(u32, u32)]) {
     }
 }
 
+/// Supported-Vendor-Id of a CER/CEA (RFC 6733 §5.3.6): 3GPP always, and ETSI
+/// beside it when Rx is advertised. Rx takes Reservation-Priority over from
+/// ETSI TS 183 017, and TS 29.214 table 5.4.0.1 has "The support of this AVP
+/// shall be advertised in the capabilities exchange mechanisms (CER/CEA) by
+/// including the ETSI parameter in the Supported-Vendor-Id AVP".
+fn encode_supported_vendor_ids(avps: &mut Vec<u8>, application_ids: &[(u32, u32)]) {
+    avps.extend_from_slice(&encode_avp_u32(
+        avp::SUPPORTED_VENDOR_ID,
+        dictionary::VENDOR_3GPP,
+    ));
+    if application_ids
+        .iter()
+        .any(|&(_, app_id)| app_id == dictionary::RX_APP_ID)
+    {
+        avps.extend_from_slice(&encode_avp_u32(
+            avp::SUPPORTED_VENDOR_ID,
+            dictionary::VENDOR_ETSI,
+        ));
+    }
+}
+
 pub fn build_cer(config: &PeerConfig, hbh: u32, e2e: u32) -> Vec<u8> {
     let mut avps = Vec::new();
 
@@ -666,10 +691,7 @@ pub fn build_cer(config: &PeerConfig, hbh: u32, e2e: u32) -> Vec<u8> {
         avp::FIRMWARE_REVISION,
         config.firmware_revision,
     ));
-    avps.extend_from_slice(&encode_avp_u32(
-        avp::SUPPORTED_VENDOR_ID,
-        dictionary::VENDOR_3GPP,
-    ));
+    encode_supported_vendor_ids(&mut avps, &config.application_ids);
 
     encode_application_ids(&mut avps, &config.application_ids);
 
@@ -700,10 +722,7 @@ pub fn build_cea(config: &PeerConfig, result_code: u32, hbh: u32, e2e: u32) -> V
         avp::FIRMWARE_REVISION,
         config.firmware_revision,
     ));
-    avps.extend_from_slice(&encode_avp_u32(
-        avp::SUPPORTED_VENDOR_ID,
-        dictionary::VENDOR_3GPP,
-    ));
+    encode_supported_vendor_ids(&mut avps, &config.application_ids);
 
     encode_application_ids(&mut avps, &config.application_ids);
 
@@ -802,6 +821,11 @@ fn refusal_answer(raw: &[u8], origin: (&str, &str), result_code: u32) -> Option<
     )
 }
 
+/// Resolves once `shutdown()` was called, however long ago.
+async fn shutdown_requested(receiver: &mut watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|requested| *requested).await;
+}
+
 /// Spawn reader, writer, and watchdog tasks for an established connection.
 /// Returns the peer handle. Shared between client and server modes.
 pub(crate) fn spawn_connection_tasks<S>(
@@ -823,7 +847,7 @@ where
     let e2e_counter = Arc::new(AtomicU32::new(1));
     // The connection is established (CER/CEA done) by the time tasks spawn.
     let state = Arc::new(AtomicU8::new(PeerState::Open.as_u8()));
-    let shutdown = Arc::new(Notify::new());
+    let shutdown = Arc::new(watch::channel(false).0);
 
     let peer = Arc::new(DiameterPeer {
         config: config.clone(),
@@ -849,7 +873,7 @@ where
     }
 
     // Writer task
-    let shutdown_w = shutdown.clone();
+    let mut shutdown_w = shutdown.subscribe();
     let flush_close_w = peer.flush_close.clone();
     tokio::spawn(async move {
         loop {
@@ -893,7 +917,7 @@ where
                         None => break,
                     }
                 }
-                _ = shutdown_w.notified() => break,
+                _ = shutdown_requested(&mut shutdown_w) => break,
             }
         }
     });
@@ -903,7 +927,7 @@ where
     let origin_host = config.origin_host.clone();
     let origin_realm = config.origin_realm.clone();
     let write_tx_r = peer.write_tx.clone();
-    let shutdown_r = shutdown.clone();
+    let mut shutdown_r = shutdown.subscribe();
     let state_r = state.clone();
     let peer_r = peer.clone();
     let remote_cause_r = peer.remote_disconnect_cause.clone();
@@ -1039,7 +1063,7 @@ where
                         }
                     }
                 }
-                _ = shutdown_r.notified() => break,
+                _ = shutdown_requested(&mut shutdown_r) => break,
             }
         }
         // Reader loop exited → the connection is no longer usable. Mark Closed
@@ -1065,7 +1089,7 @@ where
     // requests fail over) and then closes the connection, which in client
     // mode makes the reconnect loop dial again.
     let peer_w = peer.clone();
-    let shutdown_dw = shutdown.clone();
+    let mut shutdown_dw = shutdown.subscribe();
     let tick = config
         .lifecycle
         .watchdog_interval_ms
@@ -1080,7 +1104,7 @@ where
                         break;
                     }
                 }
-                _ = shutdown_dw.notified() => break,
+                _ = shutdown_requested(&mut shutdown_dw) => break,
             }
         }
     });
@@ -1494,10 +1518,98 @@ mod tests {
         assert_advertises_gx(&build_cer(&gx_and_ro_config(), 1, 1));
     }
 
+    /// The Vendor-Specific-Application-Id advertising Sy, written out from
+    /// RFC 6733 section 6.11 and TS 29.219 clause 5.1.5: Vendor-Id 10415
+    /// (0x28AF) and Auth-Application-Id 16777302 (0x01000056).
+    const SY_VENDOR_SPECIFIC_APPLICATION_ID: [u8; 32] = [
+        0x00, 0x00, 0x01, 0x04, 0x40, 0x00, 0x00, 0x20, // 260, M, length 32
+        0x00, 0x00, 0x01, 0x0a, 0x40, 0x00, 0x00, 0x0c, // 266 Vendor-Id, M, 12
+        0x00, 0x00, 0x28, 0xaf, // 10415
+        0x00, 0x00, 0x01, 0x02, 0x40, 0x00, 0x00, 0x0c, // 258 Auth-Application-Id
+        0x01, 0x00, 0x00, 0x56, // 16777302
+    ];
+
+    fn assert_advertises_sy(wire: &[u8]) {
+        assert!(
+            wire.windows(SY_VENDOR_SPECIFIC_APPLICATION_ID.len())
+                .any(|window| window == SY_VENDOR_SPECIFIC_APPLICATION_ID),
+            "no Vendor-Specific-Application-Id for Sy in {}",
+            hex::encode(wire)
+        );
+        let tree = codec::DiameterMsg::from_wire(wire).expect("decode capabilities exchange");
+        let vendors: Vec<u32> = tree
+            .find_all(avp::SUPPORTED_VENDOR_ID, 0)
+            .filter_map(|a| a.as_u32())
+            .collect();
+        assert!(
+            vendors.contains(&dictionary::VENDOR_3GPP),
+            "got {vendors:?}"
+        );
+        assert_eq!(tree.find_all(avp::ACCT_APPLICATION_ID, 0).count(), 0);
+    }
+
+    fn sy_config() -> PeerConfig {
+        PeerConfig {
+            application_ids: vec![(dictionary::VENDOR_3GPP, dictionary::SY_APP_ID)],
+            ..gx_and_ro_config()
+        }
+    }
+
+    #[test]
+    fn cer_and_cea_advertise_sy_as_a_3gpp_auth_application() {
+        assert_advertises_sy(&build_cer(&sy_config(), 1, 1));
+        assert_advertises_sy(&build_cea(&sy_config(), dictionary::DIAMETER_SUCCESS, 1, 1));
+    }
+
     #[test]
     fn cea_advertises_gx_as_a_3gpp_auth_application() {
         let cea = build_cea(&gx_and_ro_config(), dictionary::DIAMETER_SUCCESS, 1, 1);
         assert_advertises_gx(&cea);
+    }
+
+    /// TS 29.214 table 5.4.0.1 on Reservation-Priority, the ETSI AVP Rx takes
+    /// over: "The support of this AVP shall be advertised in the capabilities
+    /// exchange mechanisms (CER/CEA) by including the ETSI parameter in the
+    /// Supported-Vendor-Id AVP." ETSI is 13019; a peer without Rx names 3GPP
+    /// alone, as before.
+    #[test]
+    fn cer_and_cea_name_etsi_as_a_supported_vendor_when_rx_is_advertised() {
+        let supported_vendors = |wire: &[u8]| -> Vec<u32> {
+            codec::DiameterMsg::from_wire(wire)
+                .expect("decode capabilities exchange")
+                .find_all(avp::SUPPORTED_VENDOR_ID, 0)
+                .filter_map(|a| a.as_u32())
+                .collect()
+        };
+        let rx_config = PeerConfig {
+            application_ids: vec![(dictionary::VENDOR_3GPP, dictionary::RX_APP_ID)],
+            ..gx_and_ro_config()
+        };
+        let success = dictionary::DIAMETER_SUCCESS;
+        assert_eq!(
+            supported_vendors(&build_cer(&rx_config, 1, 1)),
+            [10415, 13019]
+        );
+        assert_eq!(
+            supported_vendors(&build_cea(&rx_config, success, 1, 1)),
+            [10415, 13019]
+        );
+        // Supported-Vendor-Id 13019 written out from RFC 6733 §5.3.6: code 265
+        // (0x109), M, length 12, 0x32db.
+        let etsi = [
+            0x00, 0x00, 0x01, 0x09, 0x40, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x32, 0xdb,
+        ];
+        let cer = build_cer(&rx_config, 1, 1);
+        assert!(cer.windows(etsi.len()).any(|window| window == etsi));
+
+        assert_eq!(
+            supported_vendors(&build_cer(&gx_and_ro_config(), 1, 1)),
+            [10415]
+        );
+        assert_eq!(
+            supported_vendors(&build_cea(&gx_and_ro_config(), success, 1, 1)),
+            [10415]
+        );
     }
 
     /// Build a throwaway `PeerConfig` for the loopback leak tests. The watchdog
@@ -2432,5 +2544,21 @@ mod tests {
         }
         assert_eq!(peer.watchdog_state(), WatchdogState::Okay);
         assert!(peer.is_open());
+    }
+
+    /// `shutdown()` is not a broadcast to whoever happens to be waiting: the
+    /// reader, writer and watchdog tasks have not polled yet (a current-thread
+    /// runtime runs nothing until the test awaits), and the request must
+    /// still close the connection.
+    #[tokio::test]
+    async fn a_shutdown_asked_before_the_tasks_wait_still_closes_the_connection() {
+        let (client_side, _far_end) = tokio::io::duplex(8192);
+        let (incoming_tx, _incoming_rx) = mpsc::channel(64);
+        let peer = spawn_connection_tasks(fast_watchdog_config(60_000), client_side, incoming_tx);
+        peer.shutdown();
+        wait_for("the connection to close", || {
+            peer.state() == PeerState::Closed
+        })
+        .await;
     }
 }

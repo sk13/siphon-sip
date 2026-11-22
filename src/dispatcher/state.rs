@@ -27,6 +27,26 @@ pub struct TimerEntry {
     pub source_local_addr: Option<SocketAddr>,
 }
 
+/// An INVITE whose `@proxy.on_request` handlers have not all returned yet: what
+/// a CANCEL arriving in that time needs to answer it (RFC 3261 §9.2, §16.10).
+pub struct ScriptedInvite {
+    /// The INVITE as received.
+    pub request: SipMessage,
+    pub transport: Transport,
+    pub source_addr: SocketAddr,
+    pub connection_id: ConnectionId,
+    pub inbound_local_addr: SocketAddr,
+    /// The handlers have returned and the decision is being acted on: a
+    /// session may appear any moment. A CANCEL now cannot take the entry
+    /// (the INVITE may already be forwarded); it sets `cancelled`, and the
+    /// request path abandons the INVITE once its session is in the store.
+    pub relaying: bool,
+    /// A CANCEL arrived while `relaying`.
+    pub cancelled: bool,
+    /// The `Reason` headers of that CANCEL (RFC 3326).
+    pub cancel_reasons: Vec<String>,
+}
+
 /// Shared state for the dispatcher, passed to each spawned task.
 pub struct DispatcherState {
     pub engine: Arc<ScriptEngine>,
@@ -289,6 +309,22 @@ pub struct DispatcherState {
     /// The B2BUA path needs no entry: it already answers 200 to a CANCEL for a
     /// call that is no longer Calling/Ringing.
     pub cancelled_invites: Arc<DashMap<TransactionKey, ()>>,
+    /// INVITEs still with the script, keyed by the INVITE's server transaction.
+    ///
+    /// The server transaction exists from the INVITE's arrival, but the
+    /// `ProxySession` a CANCEL is matched to is only created when the script's
+    /// decision is acted on. An `async def` handler can await for a while
+    /// (filter criteria, a lookup), and a CANCEL arriving then matched nothing
+    /// and was answered 481 while the INVITE was forwarded afterwards. A CANCEL
+    /// that takes the entry here answers itself 200 and the INVITE 487, and
+    /// [`finish_request`](super::request_script::finish_request), finding the
+    /// entry gone, forwards nothing (RFC 3261 §9.2, §16.10). Present from just
+    /// before the handlers run until they have finished.
+    pub scripted_invites: Arc<DashMap<TransactionKey, ScriptedInvite>>,
+    /// INVITEs between their arrival and their call, and the CANCELs that
+    /// overtook them on another worker. See
+    /// [`InflightInvites`](crate::b2bua::inflight::InflightInvites).
+    pub inflight_invites: Arc<super::inflight_invite::InflightInviteStore>,
     /// Final non-2xx responses the B2BUA sent for an INVITE, kept for Timer H
     /// so a retransmitted INVITE is answered with it again and not taken for a
     /// new call (RFC 3261 §17.2.1). See [`CompletedInvites`].
@@ -593,12 +629,19 @@ impl DrainState {
     /// The registrant's own REGISTERs are not counted: shutdown waits for its
     /// de-registrations separately, under a bound of their own
     /// (`registrant::await_deregistrations`), and one left unanswered must not
-    /// hold the drain until its Timer F.
+    /// hold the drain until its Timer F. Nor are the requests the UAC sender
+    /// originates: nothing upstream waits on one, and each would hold the
+    /// drain for Timer K after its answer, or until Timer F without one.
     pub fn active_counts(&self) -> (usize, usize) {
         let txs = self
             .transaction_manager
             .get()
-            .map(|tm| tm.count_where(|key| !super::is_register_branch(&key.branch)))
+            .map(|tm| {
+                tm.count_where(|key| {
+                    !super::is_register_branch(&key.branch)
+                        && !crate::uac::is_uac_branch(&key.branch)
+                })
+            })
             .unwrap_or(0);
         let calls = self
             .call_actors
@@ -625,7 +668,19 @@ impl DispatcherState {
         self.advertised_addrs
             .get(transport)
             .map(|h| format_sip_host(h))
-            .unwrap_or_else(|| format_sip_host(&self.local_addr.ip().to_string()))
+            .unwrap_or_else(|| format_sip_host(&self.default_ip_for(transport).to_string()))
+    }
+
+    /// The IP a transport names for itself when nothing is advertised: its own
+    /// first listener's, never a sibling transport's (`local_addr` is the first
+    /// listener of any transport). A wildcard listener names no address and a
+    /// transport with no listener has none, so both keep `local_addr`'s.
+    fn default_ip_for(&self, transport: &Transport) -> std::net::IpAddr {
+        self.listen_addrs
+            .get(transport)
+            .map(SocketAddr::ip)
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or_else(|| self.local_addr.ip())
     }
 
     /// Return the port to use in Via/Contact headers for the given transport:
@@ -781,7 +836,7 @@ impl DispatcherState {
         resolve_advertised_host(
             &self.listener_registry,
             &self.advertised_addrs,
-            self.local_addr.ip(),
+            self.default_ip_for(transport),
             a_leg_local_addr,
             transport,
         )

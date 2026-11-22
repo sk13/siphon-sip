@@ -23,6 +23,10 @@ pub struct RegistrarConfig {
     /// leave this off and authorize via the implicit registration set).
     #[serde(default)]
     pub enforce_auth_aor_match: bool,
+    /// How many state-change events (`@registrar.on_change`,
+    /// `RegistrationChanged`) may wait for a slow consumer before it lags and
+    /// is re-told every registered AoR as a snapshot. Default 4096, floor 64.
+    pub event_capacity: Option<usize>,
     pub redis: Option<RedisBackendConfig>,
     pub postgres: Option<PostgresBackendConfig>,
     /// Registration liveness — network-initiated deregistration when a UE
@@ -30,6 +34,16 @@ pub struct RegistrarConfig {
     /// IPsec SA on UDP).  Default off.
     #[serde(default)]
     pub liveness: RegistrarLivenessConfig,
+}
+
+impl RegistrarConfig {
+    /// The state-change channel capacity: `event_capacity`, else
+    /// [`crate::registrar::Registrar::DEFAULT_EVENT_CAPACITY`]. The registrar
+    /// raises anything below its floor.
+    pub fn effective_event_capacity(&self) -> usize {
+        self.event_capacity
+            .unwrap_or(crate::registrar::Registrar::DEFAULT_EVENT_CAPACITY)
+    }
 }
 
 impl Default for RegistrarConfig {
@@ -41,6 +55,7 @@ impl Default for RegistrarConfig {
             min_expires: None,
             max_contacts: None,
             enforce_auth_aor_match: false,
+            event_capacity: None,
             redis: None,
             postgres: None,
             liveness: RegistrarLivenessConfig::default(),
@@ -165,6 +180,10 @@ pub struct RedisBackendConfig {
     /// `0` turns read-through off: lookups read only this process's memory,
     /// loaded at boot and written through (the behaviour before it existed).
     pub read_through_ttl_ms: u64,
+    /// Hold `/admin/ready` at 503 until the backend has been connected
+    /// (default false). The backend is retried in the background either way;
+    /// off, the node takes traffic on memory alone meanwhile.
+    pub required_for_readiness: bool,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +207,8 @@ struct RawRedisBackendConfig {
     pub presence_key_prefix: String,
     #[serde(default = "default_read_through_ttl_ms")]
     pub read_through_ttl_ms: u64,
+    #[serde(default)]
+    pub required_for_readiness: bool,
 }
 
 impl TryFrom<RawRedisBackendConfig> for RedisBackendConfig {
@@ -213,6 +234,7 @@ impl TryFrom<RawRedisBackendConfig> for RedisBackendConfig {
             ttl_slack_secs: raw.ttl_slack_secs,
             presence_key_prefix: raw.presence_key_prefix,
             read_through_ttl_ms: raw.read_through_ttl_ms,
+            required_for_readiness: raw.required_for_readiness,
         })
     }
 }
@@ -238,6 +260,10 @@ pub struct PostgresBackendConfig {
     pub url: String,
     #[serde(default = "default_postgres_table")]
     pub table: String,
+    /// Hold `/admin/ready` at 503 until the backend has been connected
+    /// (default false). The backend is retried in the background either way.
+    #[serde(default)]
+    pub required_for_readiness: bool,
 }
 
 fn default_postgres_table() -> String {

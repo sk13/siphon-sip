@@ -369,6 +369,15 @@ with no SIP response — an ordinary BYE, a script-driven terminate, a `drop` �
 omits both keys rather than inventing one, so `code` present always means a real
 status was on the wire.
 
+**A `bye` names the party that sent it.** When a party's BYE ended the call,
+`StasisEnd` carries `initiator: "caller" | "callee"` beside `reason: "bye"`,
+relative to the call the app owns: on a call siphon received, the A leg is the
+caller and the party it was bridged to the callee; on a call siphon placed
+(`originate`), siphon is the caller, so whoever hangs up is a callee. The side
+is read from the BYE's dialog identity (RFC 3261 §12), never its source address.
+A teardown nobody sent a BYE for (a `hangup`, `drop`, timeout or CANCEL) has no
+`initiator`.
+
 The media verbs (`play` / `stop` / `dtmf` / `hold` / `unhold` / `stream_start` /
 `stream_stop`) act on the controlled A-leg's anchored media session. They are
 resolved against the configured media backend and answer with a typed reply the
@@ -1219,6 +1228,98 @@ Rules:
 A worked attended transfer between two bridged calls is in the
 [call transfer cookbook](../cookbook/call-transfer.md#attended-transfer-between-calls-a-controller-bridged).
 
+## Recording sessions (SIPREC)
+
+With `srs.app` naming a `control.apps` entry, every recording session a
+remote SRC opens (RFC 7866) is offered to that application before siphon
+answers it or anchors any media. Without `srs.app` nothing changes: the
+`@srs.*` script hooks decide, as before.
+
+```yaml
+srs:
+  enabled: true
+  app: recorder        # a control.apps name
+```
+
+The offer is a channel like a handed-over call, its `StasisStart` marked
+`kind: "siprec"`:
+
+```json
+{ "kind": "siprec",
+  "invite": { "method": "INVITE", "ruri": "sip:rec@tenant-a.example.com",
+              "headers": [["To", "<sip:rec@tenant-a.example.com>"], ["From", "..."]] },
+  "source_ip": "198.51.100.20", "source_port": 5061, "transport": "tls",
+  "recording_session": {
+    "session_id": "...", "sip_session_ids": ["..."], "datamode": "complete",
+    "participants": [{ "participant_id": "p-a", "aor": "sip:alice@example.com", "name": "Alice" }],
+    "streams": [{ "stream_id": "s-0", "label": "1", "media": "audio" }],
+    "participant_stream": [{ "participant_id": "p-a", "send": ["s-0"], "recv": ["s-1"] }] } }
+```
+
+`invite.ruri` and the headers are the request as received, so a multi-tenant
+controller can file the recording under the tenant its Request-URI host
+names. `source_ip` / `source_port` are the SRC's own address. On a listener
+behind a PROXY-protocol front, that is the address the PROXY header named,
+exactly as a call's `StasisStart` reports it. `participant_stream` is the parsed
+`participantstreamassoc`, which says which participant sends which stream.
+
+The application answers with one of two verbs within the handoff deadline
+(`control.limits.handoff_deadline_ms`):
+
+| verb | args | effect |
+|---|---|---|
+| `accept` | `profile`, `format` (`wav` \| `ogg_opus`), `bitrate_bps` (`ogg_opus` only), `channels` (`mono` \| `stereo`), `path` (an absolute directory; siphon names the files) | 200 to the SRC, each stream answered recvonly on its own engine call and recorded. `mono` (the default) writes a file per stream. `stereo` on a two-stream session writes one file, a participant per channel: left is the stream the first `participantstreamassoc` sends, falling back to stream order. With one stream, three or more, or an engine older than siphon-rtp 0.21.0, `stereo` falls back to a file per stream. |
+| `reject` | `code` (3xx-6xx, default 603), `reason` | that final response; nothing is anchored |
+
+`format` and `bitrate_bps` are checked as `record_start` checks them, and an
+unknown `profile` is refused. No decision by the deadline is a `503 No
+Controller Response`, and no connected application is a `503 No Controller
+Available`; neither answers 200.
+
+Once accepted, `hangup` BYEs the SRC and ends the recording. The channel ends
+with `StasisEnd`: `bye` when the SRC hung up, `hangup` for the application's
+own, `rejected` (with `code`) for a refused session, `cancelled` (487) when the
+SRC cancelled first, `unacknowledged` when it never ACKed the 200, and
+`owner_lost` when the application's connection is lost and its `on_lost` is
+`hangup`.
+
+While it records, and when it ends, the channel gets:
+
+| event | payload | when |
+|---|---|---|
+| `RecordingFinished` | `{recording_id, path, format, channels, stream_ids, label, labels, participant_ids, duration_ms, reason}` | the engine has closed a file. `label` is the stream's `a=label`. `stream_ids` and `participant_ids` come from the metadata: the `<stream>` with that label, and the participants whose `participantstreamassoc` sends it. `reason` is the engine's (`call_ended`, `stopped`, `max_duration`, `silence`, `error`). |
+| `RecordingMetadataUpdated` | `{session_id, datamode, metadata}` | a re-INVITE or UPDATE carried metadata. `datamode` is the update's own, and `metadata` is the merged snapshot, in the offer's `recording_session` shape. |
+| `RecordingSessionEnded` | `{session_id, sip_session_ids, reason, metadata, recordings}` | every file of an ended session is closed. `recordings` holds the `RecordingFinished` payloads, and `metadata` is the final snapshot. |
+
+A stereo file is reported once, with `channels: "stereo"`, both labels in
+`labels` and both stream ids in `stream_ids`, left first.
+
+An accepted session can also be streamed live to a WebSocket with
+`stream_start {mode: "tee", ws_uri, channels, sample_rate}`, as a call can,
+with or without a recording. The tee carries every live stream, one channel
+each, starting with the stream the first participant sends. Two streams are
+one stereo stream unless `channels` says otherwise. More than one stream needs
+siphon-rtp 0.21.0 or later (`ws_tee_multi_source`); an older engine refuses the
+tee. The audio is what the SRC sends, so `direction` is `caller` or `both`, and
+`mode: bridge` is refused. `stream_stop` detaches the tee, and the session's own
+end ends it. No other media verb applies to a recording session.
+The `accept` reply returns before the engine has the streams up, so a
+`stream_start` sent straight after it can find no live stream yet (`not_found`).
+Wait for the channel's `MediaStarted` first.
+
+An ended session's `StasisEnd` comes after its `RecordingSessionEnded`, so by the
+time a controller sees the channel end, every file it lists is complete. A file
+the engine never reports closed within 10 s is left out, and the session ends
+without it. The `file` and `http` storage backends also run only after the files
+close. `http` retries a failed post three times (after 1, 2 and 4 s) when there
+was no response, a 5xx or a 429.
+
+They run after the channel's `StasisEnd`, so an application that stores each
+recording itself sets `srs.backend: none`. With `file`, siphon writes the
+session's `metadata.json` into the session's directory after the application
+has seen the session end, and recreates the directory if the application has
+already removed it.
+
 ## Placing a call: `originate`
 
 Every verb above acts on a call that already arrived. `originate` is the one that
@@ -1266,7 +1367,7 @@ events on your id:
 | `ChannelStateChange` | `{state:"answered", code, sdp?}` | the callee answered; siphon has ACKed |
 | `StasisEnd` | `{reason:"rejected", code, response}` | the callee rejected it — the SIP cause, since there is no A-leg it was relayed to |
 | `StasisEnd` | `{reason:"cancelled", code:487, response}` | the leg was abandoned before answer (RFC 3261 §9.1) |
-| `StasisEnd` | `{reason:"bye"}` / `{reason:"ring timeout"}` / `{reason:<hangup reason>}` | the call ended |
+| `StasisEnd` | `{reason:"bye", initiator:"callee"}` / `{reason:"ring timeout"}` / `{reason:<hangup reason>}` | the call ended |
 
 **Media.** Exactly one plan is required, because an INVITE with no offer and no
 way to answer the callee's leaves its 2xx unanswerable (RFC 3261 §13.2.2.4) — a

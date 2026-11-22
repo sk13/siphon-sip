@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use super::request::PyRequest;
-use crate::b2bua::reoffer::{ReofferAnswer, ReofferDecision, ReofferFacts};
+use crate::b2bua::reoffer::{AnswerExtras, ReofferAnswer, ReofferDecision, ReofferFacts};
 
 /// An in-dialog offer from one party of a bridged call.
 #[pyclass(name = "Reoffer")]
@@ -191,28 +191,73 @@ impl PyReoffer {
     }
 
     /// Refuse the offer with ``code`` (300-699) and ``reason``; nothing is
-    /// relayed and the session in force stays as it was (RFC 3261 §14.1).
+    /// relayed and the session in force stays as it was (RFC 3261 §14.2).
     /// ``488`` refuses the media, ``403`` the request.
     ///
-    /// Raises ``ValueError`` for a code outside 300-699, and ``RuntimeError``
-    /// in ``@b2bua.on_reoffer_answered``.
+    /// ``body`` (str or bytes) with its ``content_type`` goes on the refusal
+    /// as given, for a service that says why in a document of its own (an
+    /// MCPTT controlling function's ``application/vnd.3gpp.mcptt-info+xml``,
+    /// TS 24.379 §6.3.3.1.14).
+    ///
+    /// ``headers`` is a ``{name: value}`` mapping added to the refusal, in its
+    /// order, such as ``Warning`` (RFC 3261 §20.43) or ``Retry-After``. The
+    /// headers siphon owns on a response it sends raise ``ValueError``, as on
+    /// ``offer.answer()``.
+    ///
+    /// Raises ``RuntimeError`` in ``@b2bua.on_reoffer_answered``;
+    /// ``ValueError`` for a code outside 300-699, an owned header, ``body``
+    /// without ``content_type`` or the reverse, or an empty ``body``;
+    /// ``TypeError`` for a header name or value that is not a str. Nothing is
+    /// decided when it raises.
     ///
     /// ```python
     /// @b2bua.on_reoffer
     /// def no_video(call, offer):
     ///     if offer.sdp and "m=video" in offer.sdp:
     ///         offer.reject(488, "Not Acceptable Here")
+    ///
+    /// @b2bua.on_reoffer
+    /// def upgrade(call, offer):
+    ///     if not may_upgrade(call):
+    ///         offer.reject(403, "Forbidden",
+    ///                      body=refusal_info_xml,
+    ///                      content_type="application/vnd.example.info+xml",
+    ///                      headers={"Warning": '399 example.com "not allowed"'})
     /// ```
-    fn reject(&mut self, code: u16, reason: &str) -> PyResult<()> {
+    #[pyo3(signature = (code, reason, body=None, content_type=None, headers=None))]
+    fn reject(
+        &mut self,
+        code: u16,
+        reason: &str,
+        body: Option<&Bound<'_, PyAny>>,
+        content_type: Option<&str>,
+        headers: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<()> {
         self.still_open("reject")?;
         if !(300..=699).contains(&code) {
             return Err(PyValueError::new_err(format!(
                 "offer.reject() takes a final non-2xx status, 300-699, not {code}"
             )));
         }
+        let headers = super::call::uas_response_headers("offer.reject", headers)?;
+        let body = match (body, content_type) {
+            (None, None) => None,
+            (Some(body), Some(content_type)) => Some((
+                content_type.to_string(),
+                super::request::extract_body_bytes(body)?,
+            )),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "offer.reject(body=…) and content_type=… go together",
+                ))
+            }
+        };
+        let extras = AnswerExtras::refusal(body, headers)
+            .map_err(|why| PyValueError::new_err(format!("offer.reject(): {why}")))?;
         self.decision = ReofferDecision::Refuse {
             code,
             reason: reason.to_string(),
+            extras,
         };
         Ok(())
     }
@@ -228,25 +273,105 @@ impl PyReoffer {
     /// told, so media keeps flowing between it and the other party, which a
     /// script can then play an announcement or music on hold to
     /// (``rtpengine.play_media``). Without an offer the 200 carries that
-    /// session as siphon's offer (RFC 3261 §14.1). Streams that are keyed,
-    /// use ICE or are grouped cannot be answered this way, and the offer is
-    /// then refused ``488``.
+    /// session as siphon's offer (RFC 3261 §14.1).
+    ///
+    /// Streams that are keyed, use ICE or are grouped (DTLS-SRTP, SDES,
+    /// BUNDLE) took the media engine to agree, and are answered this way only
+    /// for an offer that asks for none of it again: the same streams,
+    /// addresses, keys, ICE credentials and grouping the party had, with any
+    /// direction. The session in force answers that offer as it answered the
+    /// one before. An offer that restarts ICE, re-keys or moves a stream is
+    /// refused ``488``.
+    ///
+    /// On a call the media engine answered itself (``answer_local``, an
+    /// anchored ``call.progress()``), with no ``sdp`` the engine answers the
+    /// offer as it does without a handler, and ``body`` and ``headers`` go on
+    /// that 200.
     ///
     /// ``sdp`` (a str) is sent as the answer instead. Either way siphon owns
     /// its ``o=`` line (RFC 3264 §8).
     ///
-    /// Raises ``RuntimeError`` in ``@b2bua.on_reoffer_answered``.
+    /// ``body`` (str or bytes) with its ``content_type`` is sent with the
+    /// answer, for a service that carries a document of its own beside the
+    /// session description (RFC 5621 §3):
+    ///
+    /// - a single part of any type, which siphon sends as the second part of
+    ///   a ``multipart/mixed`` body after the SDP, under a boundary it draws;
+    /// - a ``multipart/*`` body without an ``application/sdp`` part, which
+    ///   siphon puts the SDP part first in, under the body's own boundary
+    ///   (build this one to give a part its own headers);
+    /// - a ``multipart/*`` body with an ``application/sdp`` part, or an
+    ///   ``application/sdp`` body: that SDP is the answer, as ``sdp`` is.
+    ///
+    /// A 200 that carries no SDP (an UPDATE without an offer) carries
+    /// ``body`` as it was given.
+    ///
+    /// ``headers`` is a ``{name: value}`` mapping added to the 200, in its
+    /// order. The headers siphon owns on a response it sends raise
+    /// ``ValueError``, as on ``call.answer()``: ``Via``, ``From``, ``To``,
+    /// ``Call-ID``, ``CSeq``, ``Max-Forwards``, ``Contact``, ``Record-Route``,
+    /// ``Route``, ``Content-Length``, ``Content-Type``, ``RSeq``, ``RAck``,
+    /// ``Require``, ``Supported``, ``Session-Expires`` and ``Min-SE``.
+    ///
+    /// ``supported`` is a list of option tags added to the ``Supported``
+    /// siphon writes on the 200 (RFC 3261 §20.37), after its own and each
+    /// once: an extension the service behind the script implements, such as
+    /// ``tdialog`` (RFC 4538) or ``norefersub`` (RFC 4488). ``Require`` stays
+    /// siphon's. ``100rel`` and ``timer`` are siphon's to negotiate and raise
+    /// ``ValueError``.
+    ///
+    /// Raises ``RuntimeError`` in ``@b2bua.on_reoffer_answered``;
+    /// ``ValueError`` for an owned header, an option tag that is not a token
+    /// or is siphon's, ``body`` without ``content_type`` or the reverse, an
+    /// empty ``body``, an answer given both in ``sdp`` and in the body, or a
+    /// ``multipart/*`` body without a ``boundary`` or a part delimited by it;
+    /// ``TypeError`` for a header name or value that is not a str, or a
+    /// ``supported`` that is not a list of str. Nothing is decided when it
+    /// raises.
     ///
     /// ```python
     /// @b2bua.on_reoffer
     /// def hold(call, offer):
     ///     if offer.kind == "hold":
     ///         offer.answer()
+    ///
+    /// @b2bua.on_reoffer
+    /// def upgrade(call, offer):
+    ///     if offer.request.get_header("Resource-Priority"):
+    ///         offer.answer(body=service_info_xml,
+    ///                      content_type="application/vnd.example.info+xml",
+    ///                      headers={"Resource-Priority": "example.0"},
+    ///                      supported=["tdialog", "norefersub"])
     /// ```
-    #[pyo3(signature = (sdp=None))]
-    fn answer(&mut self, sdp: Option<String>) -> PyResult<()> {
+    #[pyo3(signature = (sdp=None, body=None, content_type=None, headers=None, supported=None))]
+    fn answer(
+        &mut self,
+        sdp: Option<String>,
+        body: Option<&Bound<'_, PyAny>>,
+        content_type: Option<&str>,
+        headers: Option<&Bound<'_, pyo3::types::PyDict>>,
+        supported: Option<Vec<String>>,
+    ) -> PyResult<()> {
         self.still_open("answer")?;
-        self.decision = ReofferDecision::TakeOver { sdp };
+        let headers = super::call::uas_response_headers("offer.answer", headers)?;
+        let supported = crate::b2bua::reoffer::option_tags(supported.unwrap_or_default())
+            .map_err(|why| PyValueError::new_err(format!("offer.answer(supported=…): {why}")))?;
+        let body = match (body, content_type) {
+            (None, None) => None,
+            (Some(body), Some(content_type)) => Some((
+                content_type.to_string(),
+                super::request::extract_body_bytes(body)?,
+            )),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "offer.answer(body=…) and content_type=… go together",
+                ))
+            }
+        };
+        let (sdp, mut extras) = AnswerExtras::checked(sdp, body, headers)
+            .map_err(|why| PyValueError::new_err(format!("offer.answer(): {why}")))?;
+        extras.supported = supported;
+        self.decision = ReofferDecision::TakeOver { sdp, extras };
         Ok(())
     }
 
@@ -328,20 +453,127 @@ mod tests {
         Python::initialize();
         Python::attach(|python| {
             let mut offer = PyReoffer::offered(facts(), request(python));
-            assert!(offer.reject(200, "OK").is_err());
-            assert!(offer.reject(183, "Session Progress").is_err());
-            assert!(offer.reject(700, "Beyond").is_err());
+            assert!(offer.reject(200, "OK", None, None, None).is_err());
+            assert!(offer
+                .reject(183, "Session Progress", None, None, None)
+                .is_err());
+            assert!(offer.reject(700, "Beyond", None, None, None).is_err());
             assert_eq!(offer.decision(), &ReofferDecision::Relay);
             offer
-                .reject(488, "Not Acceptable Here")
+                .reject(488, "Not Acceptable Here", None, None, None)
                 .expect("488 is a refusal");
             assert_eq!(
                 offer.decision(),
                 &ReofferDecision::Refuse {
                     code: 488,
-                    reason: "Not Acceptable Here".to_string()
+                    reason: "Not Acceptable Here".to_string(),
+                    extras: AnswerExtras::default(),
                 }
             );
+        });
+    }
+
+    #[test]
+    fn reject_takes_a_body_and_headers_for_the_refusal() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            let headers = pyo3::types::PyDict::new(python);
+            headers
+                .set_item("Warning", "399 mcx.example.com \"not allowed\"")
+                .expect("set");
+            headers.set_item("Retry-After", "30").expect("set");
+            let body = pyo3::types::PyString::new(python, "<mcpttinfo/>");
+            offer
+                .reject(
+                    403,
+                    "Forbidden",
+                    Some(body.as_any()),
+                    Some("application/vnd.3gpp.mcptt-info+xml"),
+                    Some(&headers),
+                )
+                .expect("open");
+            assert_eq!(
+                offer.decision(),
+                &ReofferDecision::Refuse {
+                    code: 403,
+                    reason: "Forbidden".to_string(),
+                    extras: AnswerExtras {
+                        body: Some((
+                            "application/vnd.3gpp.mcptt-info+xml".to_string(),
+                            b"<mcpttinfo/>".to_vec()
+                        )),
+                        headers: vec![
+                            (
+                                "Warning".to_string(),
+                                "399 mcx.example.com \"not allowed\"".to_string()
+                            ),
+                            ("Retry-After".to_string(), "30".to_string()),
+                        ],
+                        supported: Vec::new(),
+                    },
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn reject_refuses_what_it_cannot_send_and_decides_nothing() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            for owned in [
+                "Via",
+                "From",
+                "To",
+                "Call-ID",
+                "CSeq",
+                "Contact",
+                "Content-Length",
+                "Content-Type",
+                "Require",
+                "Supported",
+            ] {
+                let headers = pyo3::types::PyDict::new(python);
+                headers.set_item(owned, "x").expect("set");
+                let error = offer
+                    .reject(403, "Forbidden", None, None, Some(&headers))
+                    .expect_err(owned);
+                assert!(
+                    error.is_instance_of::<PyValueError>(python),
+                    "{owned}: {error}"
+                );
+                assert!(error.to_string().contains(owned), "{owned}: {error}");
+                assert!(
+                    error.to_string().contains("offer.reject"),
+                    "{owned}: {error}"
+                );
+            }
+            let headers = pyo3::types::PyDict::new(python);
+            headers.set_item("Warning", 399).expect("set");
+            let error = offer
+                .reject(403, "Forbidden", None, None, Some(&headers))
+                .expect_err("not a str");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(python));
+            let body = pyo3::types::PyString::new(python, "<info/>");
+            let empty = pyo3::types::PyString::new(python, "");
+            assert!(offer
+                .reject(403, "Forbidden", Some(body.as_any()), None, None)
+                .is_err());
+            assert!(offer
+                .reject(403, "Forbidden", None, Some("text/plain"), None)
+                .is_err());
+            let error = offer
+                .reject(
+                    403,
+                    "Forbidden",
+                    Some(empty.as_any()),
+                    Some("text/plain"),
+                    None,
+                )
+                .expect_err("empty");
+            assert!(error.to_string().contains("empty"), "{error}");
+            assert_eq!(offer.decision(), &ReofferDecision::Relay);
         });
     }
 
@@ -350,15 +582,200 @@ mod tests {
         Python::initialize();
         Python::attach(|python| {
             let mut offer = PyReoffer::offered(facts(), request(python));
-            offer.answer(None).expect("open");
-            assert_eq!(offer.decision(), &ReofferDecision::TakeOver { sdp: None });
-            offer.answer(Some("v=0\r\n".to_string())).expect("open");
+            offer.answer(None, None, None, None, None).expect("open");
             assert_eq!(
                 offer.decision(),
                 &ReofferDecision::TakeOver {
-                    sdp: Some("v=0\r\n".to_string())
+                    sdp: None,
+                    extras: AnswerExtras::default()
                 }
             );
+            offer
+                .answer(Some("v=0\r\n".to_string()), None, None, None, None)
+                .expect("open");
+            assert_eq!(
+                offer.decision(),
+                &ReofferDecision::TakeOver {
+                    sdp: Some("v=0\r\n".to_string()),
+                    extras: AnswerExtras::default()
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn answer_takes_a_body_and_headers_for_the_200() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            let headers = pyo3::types::PyDict::new(python);
+            headers
+                .set_item("Resource-Priority", "example.0")
+                .expect("set");
+            headers.set_item("X-Second", "2").expect("set");
+            let body = pyo3::types::PyBytes::new(python, b"<info/>");
+            offer
+                .answer(
+                    None,
+                    Some(body.as_any()),
+                    Some("application/vnd.example.info+xml"),
+                    Some(&headers),
+                    None,
+                )
+                .expect("open");
+            assert_eq!(
+                offer.decision(),
+                &ReofferDecision::TakeOver {
+                    sdp: None,
+                    extras: AnswerExtras {
+                        body: Some((
+                            "application/vnd.example.info+xml".to_string(),
+                            b"<info/>".to_vec()
+                        )),
+                        headers: vec![
+                            ("Resource-Priority".to_string(), "example.0".to_string()),
+                            ("X-Second".to_string(), "2".to_string()),
+                        ],
+                        supported: Vec::new(),
+                    }
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn answer_takes_option_tags_for_the_supported_of_the_200() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            offer
+                .answer(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec![
+                        "tdialog".to_string(),
+                        "norefersub".to_string(),
+                        "tdialog".to_string(),
+                    ]),
+                )
+                .expect("open");
+            assert_eq!(
+                offer.decision(),
+                &ReofferDecision::TakeOver {
+                    sdp: None,
+                    extras: AnswerExtras {
+                        body: None,
+                        headers: Vec::new(),
+                        supported: vec!["tdialog".to_string(), "norefersub".to_string()],
+                    }
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn answer_refuses_an_option_tag_siphon_owns_and_decides_nothing() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            for refused in ["timer", "100rel", "not a token"] {
+                let error = offer
+                    .answer(None, None, None, None, Some(vec![refused.to_string()]))
+                    .expect_err(refused);
+                assert!(
+                    error.is_instance_of::<PyValueError>(python),
+                    "{refused}: {error}"
+                );
+                assert!(
+                    error.to_string().contains("offer.answer(supported="),
+                    "{refused}: {error}"
+                );
+            }
+            assert_eq!(offer.decision(), &ReofferDecision::Relay);
+        });
+    }
+
+    #[test]
+    fn answer_refuses_what_it_cannot_send_and_decides_nothing() {
+        Python::initialize();
+        Python::attach(|python| {
+            let mut offer = PyReoffer::offered(facts(), request(python));
+            let body = pyo3::types::PyString::new(python, "<info/>");
+            // Every header siphon owns on a response it sends.
+            for owned in [
+                "Via",
+                "From",
+                "To",
+                "Call-ID",
+                "CSeq",
+                "Max-Forwards",
+                "Contact",
+                "Record-Route",
+                "Route",
+                "Content-Length",
+                "Content-Type",
+                "RSeq",
+                "RAck",
+                "Require",
+                "Supported",
+                "Session-Expires",
+                "Min-SE",
+            ] {
+                let headers = pyo3::types::PyDict::new(python);
+                headers.set_item(owned, "x").expect("set");
+                let error = offer
+                    .answer(None, None, None, Some(&headers), None)
+                    .expect_err(owned);
+                assert!(
+                    error.is_instance_of::<PyValueError>(python),
+                    "{owned}: {error}"
+                );
+                assert!(error.to_string().contains(owned), "{owned}: {error}");
+                assert!(
+                    error.to_string().contains("offer.answer"),
+                    "{owned}: {error}"
+                );
+            }
+            // A header name or value that is not a str.
+            let headers = pyo3::types::PyDict::new(python);
+            headers.set_item("X-Number", 5).expect("set");
+            let error = offer
+                .answer(None, None, None, Some(&headers), None)
+                .expect_err("not a str");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(python));
+            // A body and its type go together.
+            assert!(offer
+                .answer(None, Some(body.as_any()), None, None, None)
+                .is_err());
+            assert!(offer
+                .answer(None, None, Some("text/plain"), None, None)
+                .is_err());
+            // An answer given twice.
+            let sdp = pyo3::types::PyString::new(python, "v=0\r\n");
+            let error = offer
+                .answer(
+                    Some("v=0\r\n".to_string()),
+                    Some(sdp.as_any()),
+                    Some("application/sdp"),
+                    None,
+                    None,
+                )
+                .expect_err("twice");
+            assert!(error.to_string().contains("pass one"), "{error}");
+            // A multipart body with no boundary to put the SDP part under.
+            let error = offer
+                .answer(
+                    None,
+                    Some(body.as_any()),
+                    Some("multipart/mixed"),
+                    None,
+                    None,
+                )
+                .expect_err("no boundary");
+            assert!(error.to_string().contains("boundary"), "{error}");
+            assert_eq!(offer.decision(), &ReofferDecision::Relay);
         });
     }
 
@@ -382,8 +799,10 @@ mod tests {
         Python::initialize();
         Python::attach(|python| {
             assert!(offer.request(python).is_none());
-            assert!(offer.reject(488, "Not Acceptable Here").is_err());
-            assert!(offer.answer(None).is_err());
+            assert!(offer
+                .reject(488, "Not Acceptable Here", None, None, None)
+                .is_err());
+            assert!(offer.answer(None, None, None, None, None).is_err());
         });
         assert_eq!(offer.decision(), &ReofferDecision::Relay);
     }

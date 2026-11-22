@@ -3917,6 +3917,8 @@ mod tests {
                                         duration_ms: None,
                                         to_tag: None,
                                         stats: None,
+                                        streams: Vec::new(),
+                                        video_declined: None,
                                         play_id: None,
                                         recording_id: None,
                                     },
@@ -3925,6 +3927,8 @@ mod tests {
                                         duration_ms: None,
                                         to_tag: None,
                                         stats: None,
+                                        streams: Vec::new(),
+                                        video_declined: None,
                                         play_id: None,
                                         recording_id: None,
                                     },
@@ -3957,6 +3961,10 @@ mod tests {
             body: impl FnOnce(Python<'_>, &Bound<'_, PyRtpEngine>) -> T + Send + 'static,
         ) -> T {
             tokio::task::spawn_blocking(move || {
+                // Scripts run on the process-wide async pool, whose drivers other
+                // tests hold for seconds at a time; held here, on this blocking thread
+                // and not across an await, so a handler is not starved meanwhile.
+                let _serial = crate::script::async_pool::pool_test_guard();
                 Python::attach(|python| {
                     let engine = Bound::new(python, engine).unwrap();
                     body(python, &engine)

@@ -151,7 +151,7 @@ pub struct DiameterConfig {
     /// case omits this and uses the flat `clients` / `servers` / `connect_to`
     /// fields above instead.
     #[serde(default)]
-    pub tenants: std::collections::HashMap<String, DiameterTenant>,
+    pub tenants: indexmap::IndexMap<String, DiameterTenant>,
     /// Generic event sink for Python-emitted signalling events.
     #[serde(default)]
     pub event_sink: Option<EventSinkConfig>,
@@ -167,7 +167,7 @@ impl DiameterConfig {
     /// of the server runs through exactly the same path either way. Pure
     /// client-mode NFs (no identity, no peer lists) yield an empty map and
     /// never reach the server bootstrap.
-    pub fn effective_tenants(&self) -> std::collections::HashMap<String, DiameterTenant> {
+    pub fn effective_tenants(&self) -> indexmap::IndexMap<String, DiameterTenant> {
         if !self.tenants.is_empty() {
             return self.tenants.clone();
         }
@@ -175,9 +175,9 @@ impl DiameterConfig {
         // alone is set by pure client-mode NFs too, so it must not by itself
         // conjure a server tenant.
         if self.clients.is_empty() && self.servers.is_empty() && self.connect_to.is_empty() {
-            return std::collections::HashMap::new();
+            return indexmap::IndexMap::new();
         }
-        let mut tenants = std::collections::HashMap::new();
+        let mut tenants = indexmap::IndexMap::new();
         tenants.insert(
             "default".to_string(),
             DiameterTenant {
@@ -522,6 +522,8 @@ pub enum DiameterApplication {
     Rx,
     /// Gx (TS 29.212) — policy and charging control, PCEF ↔ PCRF.
     Gx,
+    /// Sy (TS 29.219) — spending limits, PCRF ↔ OCS.
+    Sy,
     /// S6c (TS 29.336) — SMSC ↔ HSS for SMS-over-Diameter.
     S6c,
     /// SGd (TS 29.338) — SMSC ↔ MME/SGSN for SMS-over-NAS delivery.
@@ -547,6 +549,7 @@ impl DiameterApplication {
             Self::Sh => (dictionary::VENDOR_3GPP, dictionary::SH_APP_ID),
             Self::Rx => (dictionary::VENDOR_3GPP, dictionary::RX_APP_ID),
             Self::Gx => (dictionary::VENDOR_3GPP, dictionary::GX_APP_ID),
+            Self::Sy => (dictionary::VENDOR_3GPP, dictionary::SY_APP_ID),
             Self::Ro => (0, dictionary::RO_APP_ID),
             Self::Rf => (0, dictionary::RF_APP_ID),
             Self::S6c => (dictionary::VENDOR_3GPP, dictionary::S6C_APP_ID),

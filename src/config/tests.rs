@@ -1024,6 +1024,30 @@ registrar:
 }
 
 #[test]
+fn registrar_event_capacity_defaults_and_overrides() {
+    let base = r#"
+listen:
+  udp:
+    - "0.0.0.0:5060"
+domain:
+  local:
+    - "example.com"
+script:
+  path: "scripts/proxy_default.py"
+registrar:
+  backend: memory
+"#;
+    let config = Config::from_str(base).unwrap();
+    assert_eq!(config.registrar.event_capacity, None);
+    assert_eq!(config.registrar.effective_event_capacity(), 4096);
+
+    let raised = format!("{base}  event_capacity: 20000\n");
+    let config = Config::from_str(&raised).unwrap();
+    assert_eq!(config.registrar.event_capacity, Some(20000));
+    assert_eq!(config.registrar.effective_event_capacity(), 20000);
+}
+
+#[test]
 fn parses_registrant_config() {
     let yaml = r#"
 listen:
@@ -4310,6 +4334,56 @@ fn a_listening_node_can_advertise_zh_and_zn() {
 }
 
 #[test]
+fn diameter_route_accepts_the_sy_application() {
+    let yaml = concat!(
+        "listen:\n",
+        "  udp:\n",
+        "    - \"0.0.0.0:5060\"\n",
+        "domain:\n",
+        "  local:\n",
+        "    - \"example.org\"\n",
+        "script:\n",
+        "  path: \"scripts/proxy_default.py\"\n",
+        "diameter:\n",
+        "  origin_host: \"siphon.example.org\"\n",
+        "  origin_realm: \"example.org\"\n",
+        "  peers:\n",
+        "    - name: \"ocs1\"\n",
+        "      host: \"ocs1.example.org\"\n",
+        "      destination_realm: \"example.org\"\n",
+        "  routes:\n",
+        "    - application: sy\n",
+        "      peers: [\"ocs1\"]\n",
+    );
+    let config = Config::from_str(yaml).unwrap();
+    let diameter = config.diameter.as_ref().unwrap();
+    assert_eq!(diameter.routes[0].application, DiameterApplication::Sy);
+
+    // TS 29.219 clause 5.1.5: 3GPP vendor 10415, application 16777302.
+    assert_eq!(DiameterApplication::Sy.to_app_id(), (10415, 16_777_302));
+
+    let ocs = diameter.to_peer_config(&diameter.peers[0], "SIPhon", "1.2.3");
+    assert_eq!(
+        ocs.application_ids,
+        vec![DiameterApplication::Sy.to_app_id()]
+    );
+    let peers = diameter.peers_for_application(&DiameterApplication::Sy, None);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].name, "ocs1");
+
+    // A server-mode `applications:` list takes it as well.
+    let advertised: Vec<DiameterAdvertisedApplication> =
+        serde_saphyr::from_str("[sy, gx]").unwrap();
+    assert_eq!(
+        advertised,
+        vec![
+            DiameterAdvertisedApplication::Application(DiameterApplication::Sy),
+            DiameterAdvertisedApplication::Application(DiameterApplication::Gx),
+        ]
+    );
+}
+
+#[test]
 fn diameter_absent_when_not_configured() {
     let config = Config::from_str(minimal_yaml()).unwrap();
     assert!(config.diameter.is_none());
@@ -6481,5 +6555,250 @@ fn registrar_redis_presence_key_prefix_defaults_and_overrides() {
     assert_eq!(
         config.registrar.redis.expect("redis").presence_key_prefix,
         "scscf-a:presence:"
+    );
+}
+
+/// The registrar backend keeps a node out of rotation until it has been
+/// connected only when asked to.
+#[test]
+fn registrar_backend_required_for_readiness_defaults_off_and_parses() {
+    let config = Config::from_str(&backend_yaml(
+        "registrar:\n  backend: redis\n  redis:\n    url: \"redis://127.0.0.1:6379\"\n",
+    ))
+    .expect("config");
+    assert!(
+        !config
+            .registrar
+            .redis
+            .expect("redis")
+            .required_for_readiness
+    );
+
+    let config = Config::from_str(&backend_yaml(
+        "registrar:\n  backend: redis\n  redis:\n    url: \"redis://127.0.0.1:6379\"\n    \
+         required_for_readiness: true\n",
+    ))
+    .expect("config");
+    assert!(
+        config
+            .registrar
+            .redis
+            .expect("redis")
+            .required_for_readiness
+    );
+
+    let config = Config::from_str(&backend_yaml(
+        "registrar:\n  backend: postgres\n  postgres:\n    url: \"postgres://localhost/siphon\"\n    \
+         required_for_readiness: true\n",
+    ))
+    .expect("config");
+    assert!(
+        config
+            .registrar
+            .postgres
+            .expect("postgres")
+            .required_for_readiness
+    );
+}
+
+#[test]
+fn direct_dispatch_defaults_to_off() {
+    assert_eq!(
+        ScriptConfig::default().direct_dispatch,
+        crate::config::DirectDispatch::Off
+    );
+    let config: Config = Config::from_str(MINIMAL_DIRECT_DISPATCH_YAML).unwrap();
+    assert_eq!(
+        config.script.direct_dispatch,
+        crate::config::DirectDispatch::Off
+    );
+    assert!(!config.script.direct_dispatch.is_on());
+}
+
+const MINIMAL_DIRECT_DISPATCH_YAML: &str = "\
+listen:
+  udp:
+    - \"0.0.0.0:5060\"
+domain:
+  local:
+    - \"example.com\"
+script:
+  path: \"scripts/proxy_default.py\"
+";
+
+/// `on` and `off` are read as written, quoted or bare, in any case, and as
+/// the booleans a YAML 1.1 reader makes of them.
+#[test]
+fn direct_dispatch_reads_on_and_off() {
+    use crate::config::DirectDispatch;
+    for (written, expected) in [
+        ("on", DirectDispatch::On),
+        ("off", DirectDispatch::Off),
+        ("\"on\"", DirectDispatch::On),
+        ("\"off\"", DirectDispatch::Off),
+        ("On", DirectDispatch::On),
+        ("OFF", DirectDispatch::Off),
+        ("true", DirectDispatch::On),
+        ("false", DirectDispatch::Off),
+    ] {
+        let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  direct_dispatch: {written}\n");
+        let config = Config::from_str(&yaml).unwrap();
+        assert_eq!(config.script.direct_dispatch, expected, "{written}");
+        assert_eq!(
+            config.script.direct_dispatch.is_on(),
+            expected == DirectDispatch::On
+        );
+    }
+}
+
+#[test]
+fn direct_dispatch_rejects_anything_else() {
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  direct_dispatch: auto\n");
+    let error = Config::from_str(&yaml).expect_err("not a mode");
+    assert!(error.to_string().contains("direct_dispatch"), "{error}");
+}
+
+#[test]
+fn script_gc_defaults_to_leaving_the_collector_alone() {
+    use crate::config::ScriptGcConfig;
+    let untouched = ScriptGcConfig {
+        freeze_after_load: false,
+        threshold: None,
+    };
+    assert_eq!(ScriptGcConfig::default(), untouched);
+    assert_eq!(ScriptConfig::default().gc, untouched);
+    let config = Config::from_str(MINIMAL_DIRECT_DISPATCH_YAML).unwrap();
+    assert_eq!(config.script.gc, untouched);
+    // An empty block is the same as none.
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc: {{}}\n");
+    assert_eq!(Config::from_str(&yaml).unwrap().script.gc, untouched);
+}
+
+#[test]
+fn script_gc_reads_both_keys() {
+    let yaml = format!(
+        "{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    freeze_after_load: true\n    threshold: 50000\n"
+    );
+    let gc = Config::from_str(&yaml).unwrap().script.gc;
+    assert!(gc.freeze_after_load);
+    assert_eq!(gc.threshold, Some(50_000));
+
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: 1\n");
+    let gc = Config::from_str(&yaml).unwrap().script.gc;
+    assert!(!gc.freeze_after_load);
+    assert_eq!(gc.threshold, Some(1));
+
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: null\n");
+    assert_eq!(Config::from_str(&yaml).unwrap().script.gc.threshold, None);
+
+    let largest = crate::config::GC_THRESHOLD_MAX;
+    assert_eq!(largest, 53_687_091);
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: {largest}\n");
+    assert_eq!(
+        Config::from_str(&yaml).unwrap().script.gc.threshold,
+        Some(largest)
+    );
+}
+
+#[test]
+fn script_gc_threshold_refuses_zero_and_what_overflows_cpython() {
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: 0\n");
+    let error = Config::from_str(&yaml).expect_err("0 disables collection");
+    let message = error.to_string();
+    assert!(message.contains("script.gc.threshold"), "{message}");
+    assert!(message.contains("at least 1"), "{message}");
+
+    for too_large in ["53687092", "4294967296", "18446744073709551615"] {
+        let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: {too_large}\n");
+        let error = Config::from_str(&yaml).expect_err("overflows threshold * 40");
+        let message = error.to_string();
+        assert!(message.contains("script.gc.threshold"), "{message}");
+        assert!(message.contains("at most 53687091"), "{message}");
+    }
+
+    for not_a_count in ["-1", "many", "1.5"] {
+        let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    threshold: {not_a_count}\n");
+        assert!(Config::from_str(&yaml).is_err(), "{not_a_count}");
+    }
+}
+
+#[test]
+fn script_gc_refuses_a_key_it_does_not_know() {
+    let yaml = format!("{MINIMAL_DIRECT_DISPATCH_YAML}  gc:\n    freeze: true\n");
+    let error = Config::from_str(&yaml).expect_err("a misspelled key");
+    assert!(error.to_string().contains("freeze"), "{error}");
+}
+
+/// The SRS answers each recorded stream on a single-leg engine call of its own
+/// (RFC 7866 §8.1: it receives and never relays), which only the siphon-rtp
+/// backend can do. A recording server that boots on another backend would
+/// refuse every recording, so it refuses to start instead.
+#[test]
+fn rejects_srs_without_the_siphon_rtp_backend() {
+    let error = Config::from_str(&backend_yaml("srs:\n  enabled: true\n"))
+        .expect_err("srs on the default backend must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("srs.enabled") && message.contains("siphon-rtp"),
+        "the error should name the setting and the backend it needs: {message}"
+    );
+    let error = Config::from_str(&backend_yaml(
+        "media:\n  backend: rtpengine\nsrs:\n  enabled: true\n",
+    ))
+    .expect_err("srs on rtpengine must be rejected");
+    assert!(error.to_string().contains("rtpengine"), "{error}");
+}
+
+#[test]
+fn accepts_srs_on_the_siphon_rtp_backend() {
+    Config::from_str(&backend_yaml(
+        "media:\n  backend: siphon-rtp\nsrs:\n  enabled: true\n",
+    ))
+    .expect("srs on siphon-rtp is a valid recording server");
+}
+
+#[test]
+fn a_disabled_srs_block_needs_no_backend() {
+    Config::from_str(&backend_yaml("srs:\n  enabled: false\n"))
+        .expect("srs turned off is held to nothing");
+}
+
+/// `srs.app` hands every recording session to a control application; one
+/// nothing serves would refuse every recording at its deadline.
+#[test]
+fn rejects_srs_app_naming_an_unknown_control_app() {
+    let error = Config::from_str(&backend_yaml(concat!(
+        "media:\n  backend: siphon-rtp\n",
+        "control:\n  listen: \"127.0.0.1:9092\"\n  apps:\n    - name: recorder\n      token: \"t\"\n",
+        "srs:\n  enabled: true\n  app: typo\n",
+    )))
+    .expect_err("an unknown srs.app must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("srs.app") && message.contains("recorder"),
+        "the error should name the setting and the apps that exist: {message}"
+    );
+}
+
+#[test]
+fn rejects_srs_app_without_a_control_block() {
+    let error = Config::from_str(&backend_yaml(
+        "media:\n  backend: siphon-rtp\nsrs:\n  enabled: true\n  app: recorder\n",
+    ))
+    .expect_err("srs.app without control must be rejected");
+    assert!(error.to_string().contains("srs.app"), "{error}");
+}
+
+#[test]
+fn accepts_srs_app_naming_a_control_app() {
+    let config = Config::from_str(&backend_yaml(concat!(
+        "media:\n  backend: siphon-rtp\n",
+        "control:\n  listen: \"127.0.0.1:9092\"\n  apps:\n    - name: recorder\n      token: \"t\"\n",
+        "srs:\n  enabled: true\n  app: recorder\n",
+    )))
+    .expect("srs.app naming a configured app is valid");
+    assert_eq!(
+        config.srs.and_then(|srs| srs.app).as_deref(),
+        Some("recorder")
     );
 }

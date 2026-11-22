@@ -159,6 +159,15 @@ pub fn handle_b2bua_update(inbound: InboundMessage, message: SipMessage, state: 
     {
         return;
     }
+    // An offer that crosses a re-INVITE siphon has in progress on a dialog
+    // with no second party (RFC 3311 §5.2): 491.
+    if from_a_leg
+        && !on_early_dialog
+        && description_given(&message).is_some()
+        && crate::dispatcher::b2bua::refuse_crossing_own_offer(&inbound, &message, &call_id, state)
+    {
+        return;
+    }
     // A leg with no second party and no session the engine answers for it: a
     // leg parted from its bridge. Before its offer is taken for its media.
     if from_a_leg
@@ -179,15 +188,15 @@ pub fn handle_b2bua_update(inbound: InboundMessage, message: SipMessage, state: 
     // Track the offerer's own new endpoint SDP (its UPDATE offer, raw) so a
     // later siphon-terminated transfer offers this leg's current media if it is
     // the survivor.
-    if !message.body.is_empty() {
+    if let Some(description) = description_given(&message) {
         if from_a_leg {
             state
                 .call_actors
-                .set_leg_last_sdp(&call_id, true, &message.body);
+                .set_leg_last_sdp(&call_id, true, &description);
         } else if let Some(branch) = origin_branch.as_deref() {
-            state.call_actors.update_b_leg_on(&call_id, branch, |leg| {
-                leg.last_sdp = Some(message.body.clone())
-            });
+            state
+                .call_actors
+                .update_b_leg_on(&call_id, branch, |leg| leg.last_sdp = Some(description));
         }
     }
 
@@ -258,7 +267,7 @@ pub fn handle_b2bua_update(inbound: InboundMessage, message: SipMessage, state: 
     // call when the refresher gives up.
     if from_a_leg && winner_b_leg.is_none() {
         crate::dispatcher::b2bua::answer_one_legged_reoffer(
-            &inbound, &message, &call_id, &a_leg, "UPDATE", state,
+            &inbound, &message, &call_id, &a_leg, "UPDATE", in_force, state,
         );
         return;
     }
@@ -309,6 +318,7 @@ pub fn handle_b2bua_update(inbound: InboundMessage, message: SipMessage, state: 
             &call_id,
             offerer,
             on_early_dialog,
+            in_force.as_deref(),
             &hook.decision,
             state,
         );

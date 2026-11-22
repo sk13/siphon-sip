@@ -30,8 +30,10 @@ Example::
 
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Optional, Union
 
+from siphon_sdk.call import _uas_response_headers
 from siphon_sdk.request import Request
 
 _DIRECTIONS = ("sendrecv", "sendonly", "recvonly", "inactive")
@@ -152,6 +154,114 @@ def classify(offer: Optional[str], in_force: Optional[str]) -> str:
     return "change"
 
 
+_BOUNDARY = re.compile(r'boundary=(?:"([^"]*)"|([^;,\s]*))', re.IGNORECASE)
+
+
+def _media_type(content_type: str) -> str:
+    return content_type.split(";")[0].strip().lower()
+
+
+def _sdp_part(content_type: str, body: bytes, method: str = "offer.answer") -> Optional[str]:
+    """The ``application/sdp`` part of a multipart body, checked the way
+    siphon checks one it is to put the SDP part in."""
+    match = _BOUNDARY.search(content_type)
+    boundary = (match.group(1) or match.group(2)) if match else ""
+    if not boundary:
+        raise ValueError(
+            f"{method}(): multipart body cannot take the SDP: "
+            "missing boundary parameter in Content-Type"
+        )
+    delimiter = b"--" + boundary.encode()
+    sections = body.split(delimiter)
+    if len(sections) < 2 or not any(
+        line.startswith(delimiter) for line in body.splitlines()
+    ):
+        raise ValueError(
+            f"{method}(): multipart body cannot take the SDP: no part "
+            f"delimited by its boundary '{boundary}'"
+        )
+    for section in sections[1:]:
+        if section.startswith(b"--"):
+            break
+        head, separator, content = section.partition(b"\r\n\r\n")
+        if not separator:
+            head, separator, content = section.partition(b"\n\n")
+        for line in head.splitlines():
+            name, _, value = line.decode("utf-8", "replace").partition(":")
+            if name.strip().lower() == "content-type" and _media_type(value) == "application/sdp":
+                return content.decode("utf-8", "replace").rstrip("\r\n")
+    return None
+
+
+def sdp_and_body(
+    method: str,
+    sdp: Optional[str],
+    body: Optional[Union[str, bytes]],
+    content_type: Optional[str],
+) -> tuple[Optional[str], Optional[tuple[str, bytes]]]:
+    """Sort the ``sdp``, ``body`` and ``content_type`` of ``offer.answer()``
+    or ``b2bua.reoffer()`` into the SDP and the body sent beside it, the way
+    siphon does: a body that is the SDP, or a multipart body with an SDP
+    part, gives the SDP itself.
+
+    Raises:
+        ValueError: ``body`` without ``content_type`` or the reverse, an
+            empty ``body``, a ``content_type`` with a line break, an SDP
+            given both ways, or a ``multipart/*`` body without a
+            ``boundary`` or a part delimited by it.
+        TypeError: a ``body`` that is neither ``str`` nor ``bytes``.
+    """
+    if (body is None) != (content_type is None):
+        raise ValueError(f"{method}(body=…) and content_type=… go together")
+    if body is None or content_type is None:
+        return sdp, None
+    if not isinstance(body, (str, bytes)):
+        raise TypeError("body must be str or bytes")
+    raw = body.encode() if isinstance(body, str) else body
+    if any(character in content_type for character in "\r\n\0"):
+        raise ValueError(f"{method}(): content_type contains a line break or NUL")
+    if not raw:
+        raise ValueError(f"{method}(): body is empty")
+    twice = f"{method}(): the body carries the SDP and sdp= gives another: pass one"
+    media_type = _media_type(content_type)
+    if media_type == "application/sdp":
+        if sdp is not None:
+            raise ValueError(twice)
+        return raw.decode("utf-8", "replace"), None
+    if media_type.startswith("multipart/"):
+        part = _sdp_part(content_type, raw, method)
+        if part is not None:
+            if sdp is not None:
+                raise ValueError(twice)
+            sdp = part
+    return sdp, (content_type, raw)
+
+
+_TOKEN = re.compile(r"^[A-Za-z0-9.!%*_+`'~-]+$")
+_OWNED_OPTION_TAGS = ("100rel", "timer")
+
+def _option_tags(tags: Optional[list[str]]) -> list[str]:
+    """Check the option tags of ``offer.answer(supported=…)`` as siphon does,
+    and drop the repeats (option tags compare case-insensitively)."""
+    if tags is None:
+        return []
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, (list, tuple)):
+        raise TypeError("offer.answer(supported=…) takes a list of str option tags")
+    kept: list[str] = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            raise TypeError("offer.answer(supported=…) takes a list of str option tags")
+        if not _TOKEN.match(tag):
+            raise ValueError(f"offer.answer(supported=…): {tag!r} is not an option tag")
+        if tag.lower() in _OWNED_OPTION_TAGS:
+            raise ValueError(
+                f"offer.answer(supported=…): {tag} is an option tag siphon "
+                "negotiates itself (RFC 3262 §3, RFC 4028 §9)"
+            )
+        if tag.lower() not in (seen.lower() for seen in kept):
+            kept.append(tag)
+    return kept
+
 class Reoffer:
     """An in-dialog offer from one party of a bridged call.
 
@@ -185,6 +295,8 @@ class Reoffer:
             )
         self._request: Optional[Request] = request
         self._decision: tuple = ("relay",)
+        self._answer_extras: Optional[dict] = None
+        self._answer_supported: list[str] = []
         self._status_code: Optional[int] = None
         self._answer_sdp: Optional[str] = None
         self._answered_locally = False
@@ -279,39 +391,170 @@ class Reoffer:
 
     # -- decisions (on_reoffer) --------------------------------------------
 
-    def reject(self, code: int, reason: str) -> None:
+    def reject(
+        self,
+        code: int,
+        reason: str,
+        body: Optional[Union[str, bytes]] = None,
+        content_type: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+    ) -> None:
         """Refuse the offer with ``code`` (300-699); nothing is relayed and the
-        session stays as it was (RFC 3261 §14.1).
+        session stays as it was (RFC 3261 §14.2).
+
+        ``body`` with its ``content_type`` goes on the refusal as given, for a
+        service that says why in a document of its own (an MCPTT controlling
+        function's ``application/vnd.3gpp.mcptt-info+xml``, TS 24.379
+        §6.3.3.1.14). ``headers`` is added to the refusal, in its order, such
+        as ``Warning`` (RFC 3261 §20.43) or ``Retry-After``; the headers
+        siphon owns on a response it sends are refused, as on
+        :meth:`answer`.
+
+        Example::
+
+            @b2bua.on_reoffer
+            def upgrade(call, offer):
+                if not may_upgrade(call):
+                    offer.reject(403, "Forbidden",
+                                 body=refusal_info_xml,
+                                 content_type="application/vnd.example.info+xml",
+                                 headers={"Warning": '399 example.com "not allowed"'})
 
         Raises:
-            ValueError: for a code outside 300-699.
+            ValueError: for a code outside 300-699, an owned header, ``body``
+                without ``content_type`` or the reverse, or an empty ``body``.
+            TypeError: for a header name or value that is not a ``str``, or a
+                ``body`` that is neither ``str`` nor ``bytes``.
             RuntimeError: in ``@b2bua.on_reoffer_answered``.
+
+        Nothing is decided when it raises.
         """
         self._still_open("reject")
         if not 300 <= code <= 699:
             raise ValueError(f"offer.reject() takes a final non-2xx status, 300-699, not {code}")
+        checked = _uas_response_headers("offer.reject", headers)
+        if (body is None) != (content_type is None):
+            raise ValueError("offer.reject(body=…) and content_type=… go together")
+        raw = None
+        if body is not None and content_type is not None:
+            if not isinstance(body, (str, bytes)):
+                raise TypeError("body must be str or bytes")
+            if any(character in content_type for character in "\r\n\0"):
+                raise ValueError("offer.reject(): content_type contains a line break or NUL")
+            raw = body.encode() if isinstance(body, str) else body
+            if not raw:
+                raise ValueError("offer.reject(): body is empty")
         self._decision = ("reject", code, reason)
+        self._answer_supported = []
+        self._answer_extras = None if raw is None and not checked else {
+            "content_type": content_type if raw is not None else None,
+            "body": raw,
+            "headers": checked,
+        }
 
-    def answer(self, sdp: Optional[str] = None) -> None:
+    def answer(
+        self,
+        sdp: Optional[str] = None,
+        body: Optional[Union[str, bytes]] = None,
+        content_type: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+        supported: Optional[list[str]] = None,
+    ) -> None:
         """Answer the offer here and relay nothing.
 
         Without ``sdp`` siphon answers from the session in force toward the
         offerer (the media engine's on an anchored call), with the direction
         the offer leaves (a ``sendonly`` hold is answered ``recvonly``). The
         media engine is not told, so the other party can be played an
-        announcement. ``sdp`` is sent as the answer instead.
+        announcement. Streams that are keyed, use ICE or are grouped
+        (DTLS-SRTP, SDES, BUNDLE) are answered this way only for an offer
+        that asks for none of it again (the same streams, addresses, keys,
+        ICE credentials and grouping, any direction); an ICE restart, a
+        re-key or a moved stream is refused ``488``. On a call the media
+        engine answered itself, the engine answers the offer. ``sdp`` is sent
+        as the answer instead.
+
+        ``body`` with its ``content_type`` is sent with the answer, for a
+        service that carries a document of its own beside the session
+        description (RFC 5621 §3):
+
+        - a single part of any type goes out as the second part of a
+          ``multipart/mixed`` body after the SDP, under a boundary siphon
+          draws;
+        - a ``multipart/*`` body without an ``application/sdp`` part gets
+          the SDP part first, under its own boundary (build this one to give
+          a part its own headers);
+        - a ``multipart/*`` body with an ``application/sdp`` part, or an
+          ``application/sdp`` body, gives the answer itself, as ``sdp`` does.
+
+        A 200 that carries no SDP (an UPDATE without an offer) carries
+        ``body`` as it was given.
+
+        ``headers`` is added to the 200, in its order. The headers siphon
+        owns on a response it sends are refused, as on ``call.answer()``:
+        ``Via``, ``From``, ``To``, ``Call-ID``, ``CSeq``, ``Max-Forwards``,
+        ``Contact``, ``Record-Route``, ``Route``, ``Content-Length``,
+        ``Content-Type``, ``RSeq``, ``RAck``, ``Require``, ``Supported``,
+        ``Session-Expires`` and ``Min-SE``.
+
+        ``supported`` is a list of option tags added to the ``Supported``
+        siphon writes on the 200 (RFC 3261 §20.37), after its own and each
+        once: an extension the service behind the script implements, such as
+        ``tdialog`` (RFC 4538) or ``norefersub`` (RFC 4488). ``Require``
+        stays siphon's. ``100rel`` and ``timer`` are siphon's to negotiate.
+
+        Example::
+
+            @b2bua.on_reoffer
+            def upgrade(call, offer):
+                if offer.request.get_header("Resource-Priority"):
+                    offer.answer(body=service_info_xml,
+                                 content_type="application/vnd.example.info+xml",
+                                 headers={"Resource-Priority": "example.0"},
+                                 supported=["tdialog", "norefersub"])
 
         Raises:
             RuntimeError: in ``@b2bua.on_reoffer_answered``.
+            ValueError: for an owned header, an option tag that is not a
+                token or is ``100rel`` or ``timer``, ``body`` without
+                ``content_type`` or the reverse, an empty ``body``, an answer
+                given both in ``sdp`` and in the body, or a ``multipart/*``
+                body without a ``boundary`` or a part delimited by it.
+            TypeError: for a header name or value that is not a ``str``, or a
+                ``supported`` that is not a list of ``str``.
+
+        Nothing is decided when it raises.
         """
         self._still_open("answer")
+        checked = _uas_response_headers("offer.answer", headers)
+        tags = _option_tags(supported)
+        sdp, extras_body = sdp_and_body("offer.answer", sdp, body, content_type)
         self._decision = ("answer", sdp)
+        self._answer_supported = tags
+        self._answer_extras = {
+            "content_type": extras_body[0] if extras_body else None,
+            "body": extras_body[1] if extras_body else None,
+            "headers": checked,
+        }
 
     @property
     def decision(self) -> tuple:
         """Mock-only: ``("relay",)``, ``("reject", code, reason)`` or
         ``("answer", sdp)``."""
         return self._decision
+
+    @property
+    def answer_extras(self) -> Optional[dict]:
+        """Mock-only: what ``offer.answer()`` put beside the answer, as
+        ``{"content_type": str | None, "body": bytes | None, "headers":
+        dict}``; ``None`` unless the decision is an answer."""
+        return self._answer_extras
+
+    @property
+    def answer_supported(self) -> list[str]:
+        """Mock-only: the option tags ``offer.answer(supported=…)`` adds to
+        the ``Supported`` of the 200, repeats dropped; ``[]`` otherwise."""
+        return list(self._answer_supported)
 
     def _still_open(self, what: str) -> None:
         if self._answered:
