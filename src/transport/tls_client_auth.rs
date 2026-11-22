@@ -146,36 +146,23 @@ fn build_chain_verifier(
             .only_check_end_entity_revocation()
             .allow_unknown_revocation_status();
     }
-    builder.build().map(|verifier| verifier as Arc<dyn ClientCertVerifier>).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{field_prefix}: building the client certificate verifier: {error}"),
-        )
-    })
+    builder
+        .build()
+        .map(|verifier| verifier as Arc<dyn ClientCertVerifier>)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{field_prefix}: building the client certificate verifier: {error}"),
+            )
+        })
 }
 
 /// The CRLs in a file: PEM (`X509 CRL` blocks) or one DER CRL.
+///
+/// Read once, with no wait and retry: a script reaches this through `proxy.reload_client_crl()` on a thread that holds
+/// the interpreter, which a sleep would hold up (`clippy.toml`, `disallowed-methods`). A list that is half written
+/// fails the read, and the listener keeps the one in force; the script that asked for the reload can ask again.
 fn read_crls(
-    path: &str,
-    field_prefix: &str,
-) -> io::Result<Vec<rustls_pki_types::CertificateRevocationListDer<'static>>> {
-    // The issuer of the list rewrites it in place (truncate, then write): a read that lands in between sees a short or
-    // zero-filled file. A few tries, a quarter of a second apart, ride that out; a list that stays unreadable is an error.
-    let mut attempt = 0;
-    loop {
-        match read_crls_once(path, field_prefix) {
-            Ok(crls) => return Ok(crls),
-            Err(error) if attempt >= 8 => return Err(error),
-            Err(error) => {
-                attempt += 1;
-                warn!(%error, attempt, "client_crl not readable (being rewritten?), trying again");
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-        }
-    }
-}
-
-fn read_crls_once(
     path: &str,
     field_prefix: &str,
 ) -> io::Result<Vec<rustls_pki_types::CertificateRevocationListDer<'static>>> {
@@ -183,7 +170,10 @@ fn read_crls_once(
     use rustls_pki_types::CertificateRevocationListDer;
 
     let bytes = std::fs::read(path).map_err(|error| {
-        io::Error::new(error.kind(), format!("{field_prefix}.client_crl '{path}': {error}"))
+        io::Error::new(
+            error.kind(),
+            format!("{field_prefix}.client_crl '{path}': {error}"),
+        )
     })?;
     if bytes.windows(10).any(|window| window == b"-----BEGIN") {
         CertificateRevocationListDer::pem_slice_iter(&bytes)
@@ -202,7 +192,10 @@ fn read_crls_once(
                 )
             })
     } else if bytes.is_empty() {
-        Err(io::Error::new(io::ErrorKind::InvalidData, format!("{field_prefix}.client_crl '{path}' is empty")))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{field_prefix}.client_crl '{path}' is empty"),
+        ))
     } else {
         Ok(vec![CertificateRevocationListDer::from(bytes)])
     }
@@ -220,12 +213,18 @@ struct CrlChainVerifier {
 
 impl std::fmt::Debug for CrlChainVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CrlChainVerifier").field("crl_path", &self.crl_path).finish()
+        f.debug_struct("CrlChainVerifier")
+            .field("crl_path", &self.crl_path)
+            .finish()
     }
 }
 
 impl CrlChainVerifier {
-    fn new(roots: Arc<rustls::RootCertStore>, crl_path: &str, field_prefix: &str) -> io::Result<Self> {
+    fn new(
+        roots: Arc<rustls::RootCertStore>,
+        crl_path: &str,
+        field_prefix: &str,
+    ) -> io::Result<Self> {
         let inner = build_chain_verifier(Arc::clone(&roots), Some(crl_path), field_prefix)?;
         let hints = inner.root_hint_subjects().to_vec();
         Ok(Self {
@@ -238,13 +237,25 @@ impl CrlChainVerifier {
     }
 
     fn reload(&self) -> io::Result<()> {
-        let fresh = build_chain_verifier(Arc::clone(&self.roots), Some(&self.crl_path), &self.field_prefix)?;
-        *self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+        let fresh = build_chain_verifier(
+            Arc::clone(&self.roots),
+            Some(&self.crl_path),
+            &self.field_prefix,
+        )?;
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
         Ok(())
     }
 
     fn current(&self) -> Arc<dyn ClientCertVerifier> {
-        Arc::clone(&self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 }
 
@@ -267,7 +278,8 @@ impl ClientCertVerifier for CrlChainVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        self.current().verify_client_cert(end_entity, intermediates, now)
+        self.current()
+            .verify_client_cert(end_entity, intermediates, now)
     }
 
     fn verify_tls12_signature(
@@ -276,7 +288,8 @@ impl ClientCertVerifier for CrlChainVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.current().verify_tls12_signature(message, certificate, signature)
+        self.current()
+            .verify_tls12_signature(message, certificate, signature)
     }
 
     fn verify_tls13_signature(
@@ -285,7 +298,8 @@ impl ClientCertVerifier for CrlChainVerifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.current().verify_tls13_signature(message, certificate, signature)
+        self.current()
+            .verify_tls13_signature(message, certificate, signature)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -297,7 +311,8 @@ impl ClientCertVerifier for CrlChainVerifier {
     }
 }
 
-static CRL_VERIFIERS: std::sync::Mutex<Vec<std::sync::Weak<CrlChainVerifier>>> = std::sync::Mutex::new(Vec::new());
+static CRL_VERIFIERS: std::sync::Mutex<Vec<std::sync::Weak<CrlChainVerifier>>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn register_crl_verifier(verifier: &Arc<CrlChainVerifier>) {
     CRL_VERIFIERS
@@ -309,7 +324,9 @@ fn register_crl_verifier(verifier: &Arc<CrlChainVerifier>) {
 /// Read the client certificate revocation list again on every listener that has one. Returns how many listeners now
 /// hold the fresh list; a listener whose list cannot be read keeps the old one and is named in the error.
 pub(crate) fn reload_client_crls() -> Result<usize, String> {
-    let mut registry = CRL_VERIFIERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut registry = CRL_VERIFIERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     registry.retain(|weak| weak.strong_count() > 0);
     let mut reloaded = 0;
     let mut failures = Vec::new();
@@ -323,7 +340,10 @@ pub(crate) fn reload_client_crls() -> Result<usize, String> {
         }
     }
     if failures.is_empty() {
-        info!(listeners = reloaded, "client certificate revocation list reloaded");
+        info!(
+            listeners = reloaded,
+            "client certificate revocation list reloaded"
+        );
         Ok(reloaded)
     } else {
         Err(failures.join("; "))
