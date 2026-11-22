@@ -156,6 +156,8 @@ class Request:
         content_type: Optional[str] = None,
         transport: str = "udp",
         client_transport: Optional[str] = None,
+        tls_peer_cn: Optional[str] = None,
+        tls_peer_dns: Optional[list[str]] = None,
         source_ip: str = "127.0.0.1",
         source_port: int = 5060,
         user_agent: Optional[str] = None,
@@ -179,6 +181,8 @@ class Request:
         self._content_type = content_type
         self._transport = transport
         self._client_transport = client_transport
+        self._tls_peer_cn = tls_peer_cn
+        self._tls_peer_dns = list(tls_peer_dns) if tls_peer_dns else []
         self._source_ip = source_ip
         self._source_port = source_port
         self._user_agent = user_agent
@@ -316,6 +320,29 @@ class Request:
         """
         effective = self._client_transport or self._transport
         return effective in ("tls", "wss")
+
+    @property
+    def tls_peer_cn(self) -> Optional[str]:
+        """Common Name of the client certificate the peer presented, or ``None``.
+
+        Set when the request arrived on a TLS connection whose client
+        certificate chained to ``tls.client_ca`` (``tls.verify_client``); the
+        name is then the identity of the peer, as Kamailio's
+        ``$tls_peer_subject_cn``.  ``None`` when the request did not come over
+        TLS or the peer presented no certificate::
+
+            @proxy.on_request
+            def route(request):
+                if request.tls_peer_cn != "mcptt-server":
+                    request.reply(403, "Forbidden")
+                    return
+        """
+        return self._tls_peer_cn
+
+    @property
+    def tls_peer_dns(self) -> list[str]:
+        """DNS subjectAltNames of that client certificate (empty when there is none)."""
+        return list(self._tls_peer_dns)
 
     @property
     def wire(self) -> Optional[bytes]:

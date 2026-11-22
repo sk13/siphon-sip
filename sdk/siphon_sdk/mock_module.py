@@ -1168,6 +1168,28 @@ class MockProxyUtils:
         self._memory_pct = 25
         self._releasable: set[str] = set()
         self.releases: list[dict] = []
+        self._client_crl_listeners = 1
+        self.client_crl_reloads = 0
+
+    def reload_client_crl(self) -> int:
+        """Read the client certificate revocation list (``tls.client_crl``) again.
+
+        Reads it on every TLS listener that checks one, for the operator RPC
+        ``tls.reload`` of a script that has the credential service write the
+        list.
+
+        Returns:
+            The number of listeners that now hold the fresh list.
+
+        Raises:
+            RuntimeError: when a list cannot be read (that listener keeps the
+                one in force).
+
+        In the mock, counts the call in ``client_crl_reloads`` and returns
+        ``_client_crl_listeners`` (default 1).
+        """
+        self.client_crl_reloads += 1
+        return self._client_crl_listeners
 
     def rate_limit(self, request: Any, window_secs: float,
                    max_requests: int) -> bool:

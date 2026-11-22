@@ -1660,6 +1660,11 @@
         "kind": "method_descriptor",
         "sig": "($self, call_id, reason=None, toward=\"both\", status=487)"
       },
+      "reload_client_crl": {
+        "doc": "Read the client certificate revocation list (``tls.client_crl``) again, on every TLS listener that checks one.",
+        "kind": "method_descriptor",
+        "sig": "($self)"
+      },
       "sanity_check": {
         "doc": "Perform basic RFC 3261 sanity checks on a request.",
         "kind": "method_descriptor",
@@ -2404,6 +2409,14 @@
         "doc": "Stop the dispatcher running any further handlers for this request.",
         "kind": "method_descriptor",
         "sig": "($self)"
+      },
+      "tls_peer_cn": {
+        "doc": "Common Name of the client certificate the peer presented on the TLS connection this request arrived on, or",
+        "kind": "getset_descriptor"
+      },
+      "tls_peer_dns": {
+        "doc": "DNS subjectAltNames of that client certificate (empty when there is none).",
+        "kind": "getset_descriptor"
       },
       "to_tag": {
         "doc": "To-tag (None for initial requests).",
