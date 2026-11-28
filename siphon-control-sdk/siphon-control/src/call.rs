@@ -22,17 +22,32 @@ use crate::args::{
 use crate::{attach_if_running, interpreter_gone, json_to_py, optional_json, to_pyerr};
 
 /// The target of a transfer verb: a URI, or a registered AoR — never both.
+/// `route` is the route set of a URI target's INVITE: an AoR follows its own
+/// binding's Path, and with no target the Refer-To is dialled as the referrer
+/// wrote it, so a route set beside either is refused rather than dropped.
 fn transfer_target(
     verb: &str,
     target: Option<String>,
     aor: Option<String>,
+    route: Option<Vec<String>>,
 ) -> PyResult<Option<TransferTarget>> {
+    let route = route.unwrap_or_default();
     match (target, aor) {
         (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "{verb} takes a target URI or aor=, not both"
         ))),
-        (Some(uri), None) => Ok(Some(TransferTarget::Uri(uri))),
+        (Some(uri), None) if route.is_empty() => Ok(Some(TransferTarget::Uri(uri))),
+        (Some(uri), None) => Ok(Some(TransferTarget::uri_routed(uri, route))),
+        (None, Some(_)) if !route.is_empty() => {
+            Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{verb} route= applies to a target URI: an aor= routes each contact over its \
+                 own binding's Path"
+            )))
+        }
         (None, Some(aor)) => Ok(Some(TransferTarget::Aor(aor))),
+        (None, None) if !route.is_empty() => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{verb} route= needs the target URI it is the route set of"
+        ))),
         (None, None) => Ok(None),
     }
 }
@@ -448,6 +463,11 @@ impl Call {
     /// is kept and the rest are CANCELled. `from_uri`,
     /// `from_display`, `p_asserted_identity`, `privacy` and `headers` are the
     /// identity arguments `dial` takes, for the leg the transfer dials.
+    /// `route=` is the route set that leg's INVITE carries, a list of Route
+    /// values in name-addr form (`"<sip:scscf.example;lr>"`), topmost first, as a
+    /// `dial` target's `route` is: how an IMS application server sends the leg
+    /// back through the S-CSCF that gave it the Route. It needs `target`, refuses
+    /// `aor=` and `mode="transparent"`, which dials no leg.
     /// `number_policy` names a number policy configured on the server for the
     /// numbers in that leg's identity headers, and `format` gives one format
     /// instead (`"e164"`, `"plain"`, `"international"`, `"national"`); the
@@ -466,7 +486,7 @@ impl Call {
     #[pyo3(signature = (
         target=None, next_hop=None, mode=None, profile=None, *, aor=None, from_uri=None,
         from_display=None, p_asserted_identity=None, privacy=None, headers=None, timeout=None,
-        number_policy=None, format=None,
+        number_policy=None, format=None, route=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn accept_refer<'py>(
@@ -485,6 +505,7 @@ impl Call {
         timeout: Option<u32>,
         number_policy: Option<String>,
         format: Option<String>,
+        route: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if mode.as_deref() == Some("controller") {
             let dials_a_leg = target.is_some()
@@ -497,7 +518,8 @@ impl Call {
                 || privacy.is_some()
                 || headers.is_some()
                 || number_policy.is_some()
-                || format.is_some();
+                || format.is_some()
+                || route.is_some();
             if dials_a_leg {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "accept_refer mode \"controller\" dials no leg: it takes timeout only",
@@ -515,7 +537,7 @@ impl Call {
                 "accept_refer timeout applies to mode \"controller\"",
             ));
         }
-        let target = transfer_target("accept_refer", target, aor)?;
+        let target = transfer_target("accept_refer", target, aor, route)?;
         let dial = TransferDial {
             next_hop,
             from: from_uri,
@@ -684,7 +706,12 @@ impl Call {
     /// Pass `aor=` instead of `target` to dial a registered address-of-record
     /// over the flow its phone registered on (`not_found` when nobody is
     /// registered; several registered contacts all ring, the first to answer
-    /// is kept and the rest are CANCELled). `from_uri`,
+    /// is kept and the rest are CANCELled). `route=` is the route set the new
+    /// leg's INVITE carries, a list of Route values in name-addr form
+    /// (`"<sip:scscf.example;lr>"`), topmost first, as a `dial` target's `route`
+    /// is: the INVITE goes to the topmost entry unless `next_hop` pins it, and
+    /// the leg's own route set is the 2xx's Record-Route. It needs `target` and
+    /// refuses `aor=` (`ValueError`). `from_uri`,
     /// `from_display`, `p_asserted_identity`, `privacy` and `headers` are the
     /// identity arguments `dial` takes, for the new leg. `number_policy` names
     /// a number policy configured on the server for the numbers in its
@@ -694,7 +721,7 @@ impl Call {
     #[pyo3(signature = (
         target=None, next_hop=None, replace_a_leg=None, profile=None, timeout=None, *, aor=None,
         from_uri=None, from_display=None, p_asserted_identity=None, privacy=None, headers=None,
-        number_policy=None, format=None,
+        number_policy=None, format=None, route=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn replace_peer<'py>(
@@ -713,8 +740,9 @@ impl Call {
         headers: Option<Bound<'py, PyAny>>,
         number_policy: Option<String>,
         format: Option<String>,
+        route: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let Some(target) = transfer_target("replace_peer", target, aor)? else {
+        let Some(target) = transfer_target("replace_peer", target, aor, route)? else {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "replace_peer requires a target URI or aor=",
             ));
@@ -963,7 +991,7 @@ impl Call {
 
     /// Attach a WebSocket audio stream to ``ws_uri``.
     ///
-    /// ``mode`` picks one of two opposite operations:
+    /// ``mode`` picks one of three operations:
     ///
     /// - ``"tee"`` (default) is additive: a copy of the call's decoded audio
     ///   streams to ``ws_uri`` while the call keeps relaying. Use it for
@@ -971,6 +999,21 @@ impl Call {
     /// - ``"bridge"`` is a takeover: the WebSocket server becomes the leg's far
     ///   side and the call's own media path is unwired. On a leg that already
     ///   has a bridge it re-points in place.
+    /// - ``"split"`` streams both legs of an answered two-party call to one
+    ///   duplex stereo socket and isolates the parties from each other: channel
+    ///   0 is the offerer, channel 1 the answerer, and each party hears only
+    ///   what the server sends on its channel. This is live translation. It
+    ///   needs an engine that lists ``ws_split`` (``ControlError`` with
+    ///   ``code == "unsupported_verb"`` otherwise). ``sample_rate`` is 8000,
+    ///   16000, 24000 or 48000 here, and ``offerer_profile`` /
+    ///   ``answerer_profile`` name the media profile whose ``noise_suppression``
+    ///   runs on that party's uplink (the engine refuses a profile that asks
+    ///   for more). An engine refusal arrives as ``ControlError`` with its token
+    ///   (``ws-split-not-answered``, ``ws-split-answer-local``,
+    ///   ``ws-split-seated``, ``ws-split-already-bridged``, ...) in the details.
+    ///   The ``WsSplitStarted`` event names the SIP party on each channel, and
+    ///   after a ``WsSplitEnded`` whose ``isolated`` is true the call stays
+    ///   isolated and silent until ``await call.stream_stop(mode="split")``.
     ///
     /// ``mode`` always goes on the wire, ``"tee"`` included, so a server whose
     /// default moved can never turn a transcription into a takeover.
@@ -1000,7 +1043,9 @@ impl Call {
     ///                             direction="caller", sample_rate=16000)
     ///     await call.stream_start("wss://ai.example/agent", mode="bridge",
     ///                             profile="voice_ai")
-    #[pyo3(signature = (ws_uri, direction=None, channels=None, *, mode="tee", sample_rate=None, profile=None, media_flags=None))]
+    ///     await call.stream_start("wss://translate.example/call", mode="split",
+    ///                             sample_rate=16000, offerer_profile="denoise")
+    #[pyo3(signature = (ws_uri, direction=None, channels=None, *, mode="tee", sample_rate=None, profile=None, media_flags=None, offerer_profile=None, answerer_profile=None))]
     #[allow(clippy::too_many_arguments)]
     fn stream_start<'py>(
         &self,
@@ -1012,6 +1057,8 @@ impl Call {
         sample_rate: Option<u32>,
         profile: Option<String>,
         media_flags: Option<Bound<'py, PyAny>>,
+        offerer_profile: Option<String>,
+        answerer_profile: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = StreamOptions {
             mode: extract_stream_mode(mode)?,
@@ -1020,6 +1067,8 @@ impl Call {
             sample_rate,
             profile,
             media_flags: optional_media_flags(media_flags.as_ref())?,
+            offerer_profile,
+            answerer_profile,
         };
         let call = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1034,7 +1083,10 @@ impl Call {
     ///
     /// A tee detach is idempotent. A bridge detach is not: the engine refuses
     /// one where there is no relay to hand the call back to, and that raises
-    /// ``ControlError`` rather than leaving a live call with no audio path.
+    /// ``ControlError`` rather than leaving a live call with no audio path. A
+    /// split detach puts the direct path back between the parties without a
+    /// re-INVITE and is idempotent; it is also how a split that ended on its own
+    /// (``WsSplitEnded`` with ``isolated`` true) is released.
     #[pyo3(signature = (*, mode="tee"))]
     fn stream_stop<'py>(&self, py: Python<'py>, mode: &str) -> PyResult<Bound<'py, PyAny>> {
         let mode = extract_stream_mode(mode)?;

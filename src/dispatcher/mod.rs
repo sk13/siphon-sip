@@ -104,6 +104,8 @@ mod timers;
 mod uac_transactions;
 #[cfg(test)]
 mod unprotected_response_tests;
+mod ws_split_events;
+pub(crate) mod x2_outbound;
 mod x3_delivery;
 
 #[cfg(test)]
@@ -177,6 +179,8 @@ mod control_dial_bridge_args_tests;
 #[cfg(test)]
 mod control_dial_bridge_fallback_tests;
 #[cfg(test)]
+mod control_dial_bridge_fast_answer_tests;
+#[cfg(test)]
 mod control_dial_bridge_from_host_tests;
 #[cfg(test)]
 mod control_dial_bridge_hunt_progress_tests;
@@ -186,6 +190,8 @@ mod control_dial_bridge_offer_tests;
 mod control_dial_bridge_tests;
 #[cfg(test)]
 mod control_dial_contact_host_tests;
+#[cfg(test)]
+mod control_dial_delayed_offer_tests;
 #[cfg(test)]
 mod control_dial_identity_tests;
 #[cfg(test)]
@@ -213,7 +219,11 @@ mod control_unbridge_reoffer_tests;
 #[cfg(test)]
 mod delayed_offer_ack_tests;
 #[cfg(test)]
+mod delayed_offer_answer_tests;
+#[cfg(test)]
 mod delayed_offer_ingress_tests;
+#[cfg(test)]
+mod delayed_offer_race_tests;
 #[cfg(test)]
 mod dial_bridge_test_harness;
 #[cfg(test)]
@@ -241,9 +251,13 @@ mod handover_no_controller_tests;
 #[cfg(test)]
 mod held_bye_tests;
 #[cfg(test)]
+mod hunt_path_tests;
+#[cfg(test)]
 mod inbound_drop_tests;
 #[cfg(test)]
 mod inflight_invite_tests;
+#[cfg(test)]
+mod info_package_flow_tests;
 #[cfg(test)]
 mod invite_response_path_tests;
 #[cfg(test)]
@@ -257,7 +271,13 @@ mod lcr_route_bookkeeping_tests;
 #[cfg(test)]
 mod li_conference_tests;
 #[cfg(test)]
+mod li_mid_call_relay_tests;
+#[cfg(test)]
+mod li_mid_call_tests;
+#[cfg(test)]
 mod li_multi_delivery_tests;
+#[cfg(test)]
+mod li_outbound_tests;
 #[cfg(test)]
 mod li_session_tests;
 #[cfg(test)]
@@ -325,6 +345,8 @@ mod proxy_dialog_state_tests;
 #[cfg(test)]
 mod proxy_failure_reply_tests;
 #[cfg(test)]
+mod proxy_first_target_tests;
+#[cfg(test)]
 mod proxy_flow_ack_tests;
 #[cfg(test)]
 mod proxy_generated_locally_tests;
@@ -350,6 +372,12 @@ mod public_api_surface;
 mod recording_finished_event_tests;
 #[cfg(test)]
 mod refer_answer_tests;
+#[cfg(test)]
+mod refresh_codec_change_tests;
+#[cfg(test)]
+mod refresh_glare_tests;
+#[cfg(test)]
+mod refresh_retransmit_tests;
 #[cfg(test)]
 mod register_exchange_tests;
 #[cfg(test)]
@@ -409,6 +437,8 @@ mod session_timer_tests;
 #[cfg(test)]
 mod shutdown_teardown_tests;
 #[cfg(test)]
+mod single_leg_warning_tests;
+#[cfg(test)]
 mod single_listener_snapshot_tests;
 #[cfg(test)]
 mod spiral_invite_tests;
@@ -461,6 +491,8 @@ mod transfer_bye_tests;
 #[cfg(test)]
 mod transfer_ingress_tests;
 #[cfg(test)]
+mod transfer_route_tests;
+#[cfg(test)]
 mod uas_answer_session_timer_tests;
 #[cfg(test)]
 mod uas_bad_extension_tests;
@@ -473,6 +505,8 @@ mod unacked_answer_tests;
 #[cfg(test)]
 mod undialled_replacement_tests;
 #[cfg(test)]
+mod ws_split_events_tests;
+#[cfg(test)]
 mod ws_uri_expansion_tests;
 
 // The imperative call-control surface the scripting, admin and control-plane
@@ -482,12 +516,12 @@ mod ws_uri_expansion_tests;
 pub use b2bua::{
     b2bua_accept_refer_call, b2bua_answer_call, b2bua_answer_call_anchored, b2bua_bridge_calls,
     b2bua_cancel_originated_call, b2bua_early_media_sdp, b2bua_local_tag,
-    b2bua_media_set_ws_bridge_attached, b2bua_media_set_ws_tee, b2bua_media_target,
-    b2bua_originate, b2bua_originate_dial, b2bua_originate_prepare, b2bua_progress_call,
-    b2bua_progress_call_anchored, b2bua_refer_call, b2bua_reject_call, b2bua_reject_refer_call,
-    b2bua_replace_peer, b2bua_route_call, b2bua_terminate_call, b2bua_unbridge_call,
-    BridgeAccepted, BridgeParams, OriginateError, OriginateMedia, OriginateParams,
-    PreparedOriginate, RouteError, RouteTarget,
+    b2bua_media_set_ws_bridge_attached, b2bua_media_set_ws_split_attached, b2bua_media_set_ws_tee,
+    b2bua_media_target, b2bua_originate, b2bua_originate_dial, b2bua_originate_prepare,
+    b2bua_progress_call, b2bua_progress_call_anchored, b2bua_refer_call, b2bua_reject_call,
+    b2bua_reject_refer_call, b2bua_replace_peer, b2bua_route_call, b2bua_terminate_call,
+    b2bua_unbridge_call, BridgeAccepted, BridgeParams, OriginateError, OriginateMedia,
+    OriginateParams, PreparedOriginate, RouteError, RouteTarget,
 };
 // Crate-internal, not published: only the SIP control adapter calls these, so
 // they are deliberately not part of `siphon::dispatcher`'s API. Counted by
@@ -564,6 +598,7 @@ use target::*;
 use tasks::*;
 use timers::*;
 use uac_transactions::*;
+use ws_split_events::*;
 
 /// RTPEngine wiring produced by [`init_rtpengine`]: the media-control backend
 /// (rtpengine NG or native siphon-rtp), the media session store, and the
@@ -944,6 +979,7 @@ pub async fn run(
 
     spawn_rtpengine_events(&state, rtpengine_events_rx);
     intercept::watch_engine_calls(&state);
+    intercept::watch_warrants(&state);
 
     spawn_conference_change_events(Arc::new(RunningDispatcher));
 

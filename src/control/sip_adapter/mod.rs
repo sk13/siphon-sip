@@ -26,9 +26,14 @@ mod media_flags;
 mod media_flags_tests;
 mod originate;
 mod routing;
+mod split;
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod tests;
 mod transfer;
+#[cfg(test)]
+mod transfer_route_tests;
 
 use bridge::apply_bridge_verb;
 use call::{answer, drop_call, get_header, hangup, reject, remove_header, ring, set_header};
@@ -87,6 +92,9 @@ impl ControlAdapter for SipControlAdapter {
         // Media verbs bind to the async MediaBackend, so they run on the async
         // path; every other verb is a synchronous decision over the B2BUA rail.
         Box::pin(async move {
+            if let Some(refusal) = hold_for_delayed_answer(&command).await {
+                return refusal;
+            }
             if command.verb == MODULE_VERB {
                 // Module-level: it creates the channel rather than addressing one.
                 on_python_executor(move || originate(command)).await
@@ -132,10 +140,10 @@ impl ControlAdapter for SipControlAdapter {
                 verb("hangup", "BYE an answered call, or reject an unanswered one (args: reason)"),
                 verb("drop", "Abandon an unanswered call with NOTHING on the wire — no final response, no CANCEL (the 100 Trying siphon sent when the INVITE arrived has already gone) — and release it, so an unsolicited INVITE costs a scanner silence instead of a 404 that confirms the number it probed (args: reason, ban). Refused on an answered call, whose dialog is owed a BYE (RFC 3261 §15) — that is hangup. The reason reaches the log and the CDR, which records disconnect_initiator=control with no response code. With ban=true the caller's source is also scored in the auto-ban store (needs security.failed_auth_ban; strong weight over a stream transport, weight 1 over UDP where the source can be forged; trusted_cidrs never), so a source that keeps sending unwanted calls is banned"),
                 verb("refer", "Send an in-dialog REFER on the A-leg; the reply reports only that it was sent, the far end's verdict arrives as TransferProgress then TransferCompleted / TransferFailed (args: to, replaces)"),
-                verb("accept_refer", "Accept a pending inbound REFER (from a TransferRequested event) and run the transfer (args: target, next_hop, mode, timeout, profile, number_policy, format, from, from_display, p_asserted_identity, privacy, headers). mode is terminate (siphon dials the target), transparent (siphon relays the REFER) or controller: siphon answers 202, sends the first sipfrag NOTIFY (100 Trying) and dials nothing, and this app carries the transfer out with its other verbs, then reports with complete_refer within timeout seconds (default 60, at most 180), past which siphon reports 503 to the referrer itself; a further REFER on the call is answered 491 until then. controller takes timeout only and refuses every argument that describes a leg to dial; the other modes refuse timeout. target is a URI string, {uri} or {aor}: an AoR is dialled over the flow its phone registered on and through the Path of its binding, the only way to reach one on TCP, TLS or WSS; nobody registered is not_found, and an AoR with several registered contacts rings them all: the first to answer is brought into the call and the rest are CANCELled. The identity arguments are the ones dial takes and shape the leg the transfer dials. They and {aor} apply to mode terminate; transparent relays the REFER, dials nothing and refuses them"),
+                verb("accept_refer", "Accept a pending inbound REFER (from a TransferRequested event) and run the transfer (args: target, next_hop, mode, timeout, profile, number_policy, format, from, from_display, p_asserted_identity, privacy, headers). mode is terminate (siphon dials the target), transparent (siphon relays the REFER) or controller: siphon answers 202, sends the first sipfrag NOTIFY (100 Trying) and dials nothing, and this app carries the transfer out with its other verbs, then reports with complete_refer within timeout seconds (default 60, at most 180), past which siphon reports 503 to the referrer itself; a further REFER on the call is answered 491 until then. controller takes timeout only and refuses every argument that describes a leg to dial; the other modes refuse timeout. target is a URI string, {uri, route} or {aor}: route is the route set the transfer's new leg carries on its first INVITE, topmost first, which it is sent to unless next_hop pins it, as for dial (an application server sending the leg back through the S-CSCF that gave it the Route); the leg's dialog route set is still the 2xx's Record-Route, and route is refused beside an {aor}. An AoR is dialled over the flow its phone registered on and through the Path of its binding, the only way to reach one on TCP, TLS or WSS; nobody registered is not_found, and an AoR with several registered contacts rings them all: the first to answer is brought into the call and the rest are CANCELled. The identity arguments are the ones dial takes and shape the leg the transfer dials. They, route and {aor} apply to mode terminate; transparent relays the REFER, dials nothing and refuses them"),
                 verb("reject_refer", "Reject a pending inbound REFER with a final non-2xx (args: code, reason)"),
                 verb("complete_refer", "Report how a transfer accepted with accept_refer mode controller went: siphon sends the referrer the sipfrag NOTIFY that ends its subscription, with this status (a 2xx says the transfer succeeded) and reason phrase, and touches nothing else (args: code 200-699, reason). Report before releasing the referrer's leg, since the NOTIFY travels on its dialog: afterwards the answer is not_found. Refused invalid_state with reason no_transfer_pending when no such transfer is open on the call — already reported, past its deadline, or its referrer hung up"),
-                verb("replace_peer", "Replace one leg of this answered call with a freshly dialed target, with no REFER involved: the replaced leg stays up while the target rings and is BYE'd only once it answers. The reply says the INVITE is on the wire, PeerReplaced says the new party is bridged and the old one released (args: target, next_hop, replace_a_leg, profile, number_policy, format, timeout, from, from_display, p_asserted_identity, privacy, headers). target is a URI string, {uri} or {aor}, and the identity arguments shape the new leg, both as for accept_refer"),
+                verb("replace_peer", "Replace one leg of this answered call with a freshly dialed target, with no REFER involved: the replaced leg stays up while the target rings and is BYE'd only once it answers. The reply says the INVITE is on the wire, PeerReplaced says the new party is bridged and the old one released (args: target, next_hop, replace_a_leg, profile, number_policy, format, timeout, from, from_display, p_asserted_identity, privacy, headers). target is a URI string, {uri, route} or {aor}, and the identity arguments shape the new leg, both as for accept_refer (route is the route set the new leg's INVITE carries, as for dial)"),
                 verb("bridge", "Join this channel to another the app owns, so the two parties hear each other; the reply says the media was re-pointed and the first re-INVITE is on the wire, ChannelBridged says the audio meets (args: with, on_peer_hangup)"),
                 verb("unbridge", "Break a bridge — both legs stay answered, owned and held; the reply says the hold offers went out, ChannelUnbridged on each leg says it is parted and safe to bridge again (args: reason)"),
                 verb("route", "Return control to siphon with a routing decision: un-park the call and dial the B-leg via LCR sequential failover (args: targets, strategy, headers, caller_contact_host, caller_contact_user). caller_contact_host and caller_contact_user are the host and user part of siphon's Contact toward the caller, as contact_host and contact_user are on answer. A target is a URI string or {uri, next_hop, headers, timeout, reroute_after_progress, route, contact_host, contact_user}; contact_host and contact_user are the host and user part siphon presents in its own Contact on the attempt, as for dial; route is the route set the attempt carries, topmost first, and the attempt goes to its topmost entry unless next_hop pins it. Refused invalid_state with reason dial_in_progress while a dial is still ringing for the call: cancel_dial first"),
@@ -149,10 +157,10 @@ impl ControlAdapter for SipControlAdapter {
                 verb("dtmf", "Inject DTMF digits toward the A-leg (args: digits, duration_ms, volume_dbm0, pause_ms, to_tag)"),
                 verb("hold", "Silence the call's media in both directions on the media engine. A media gate, not a SIP hold: nothing is sent on either dialog, so no phone shows a held call, and it is refused invalid_state with reason media_not_processed on a call the engine only relays (it applies to one it transcodes, records or streams). To hold one party of a bridge with a sendonly re-offer, use unbridge"),
                 verb("unhold", "Restore the call's media after a hold"),
-                verb("stream_start", "Stream the call's audio to a WebSocket server — siphon-rtp backend only (args: ws_uri, mode=tee|bridge, and for tee: direction, channels, sample_rate). mode=tee streams a copy while the call keeps relaying; mode=bridge is a takeover that makes the server the leg's far side, and re-points in place if one is already attached"),
+                verb("stream_start", "Stream the call's audio to a WebSocket server — siphon-rtp backend only (args: ws_uri, mode=tee|bridge|split, and for tee: direction, channels, sample_rate). mode=tee streams a copy while the call keeps relaying; mode=bridge is a takeover that makes the server the leg's far side, and re-points in place if one is already attached; mode=split streams both legs of an answered two-party call to one duplex stereo socket and isolates the parties from each other (args: sample_rate 8000, 16000, 24000 or 48000, offerer_profile, answerer_profile, each the name of a media profile whose noise_suppression runs on that party's uplink). Channel 0 is the offerer, channel 1 the answerer, and WsSplitStarted names the SIP party on each. mode=split needs an engine that lists ws_split (unsupported_verb otherwise) and an engine refusal comes back with its token (ws-split-not-answered, ws-split-answer-local, ws-split-seated, ws-split-already-bridged, ...) in details.token. After a WsSplitEnded that is not detached or call_deleted the call stays isolated and silent until stream_stop mode=split"),
                 verb("record_start", "Record the call's decoded audio to a file, replying with the recording_id a later record_stop and the RecordingFinished event carry (args: format=wav|ogg_opus, bitrate_bps (ogg_opus only), direction=ingress|egress|both, channels=mono|stereo, max_duration_ms, silence_ms, path). max_duration_ms and silence_ms are the two stop conditions a voicemail greeting announces, and RecordingFinished fires only once the file is closed — so an app can attach it to an email without racing a half-written one. siphon-rtp only"),
                 verb("record_stop", "Stop a recording (args: recording_id; absent stops every recording on the call)"),
-                verb("stream_stop", "Stop streaming the call's audio (args: mode=tee|bridge). A tee stop is idempotent; a bridge stop is refused where there is no relay to return the call to"),
+                verb("stream_stop", "Stop streaming the call's audio (args: mode=tee|bridge|split). A tee stop is idempotent; a bridge stop is refused where there is no relay to return the call to; a split stop puts the direct path back between the parties without a re-INVITE and is idempotent"),
             ],
             events: vec![
                 "StasisStart".to_string(),
@@ -243,6 +251,13 @@ impl ControlAdapter for SipControlAdapter {
                 // WsBridgeStarted, and a re-point is an ended+started pair.
                 "WsBridgeStarted".to_string(),
                 "WsBridgeEnded".to_string(),
+                // The lifecycle of a `stream_start` with `mode: split`:
+                // exactly one WsSplitEnded per WsSplitStarted. After an end
+                // that is not `detached` or `call_deleted` the call is still
+                // isolated and silent until a `stream_stop`, so a controller
+                // that is not told of it leaves two people on a dead line.
+                "WsSplitStarted".to_string(),
+                "WsSplitEnded".to_string(),
                 // The tee's lifecycle, on the same rail and for the same
                 // reason. A dead tee is less severe than a dead bridge — the
                 // call keeps relaying and only the consumer loses its copy —
@@ -359,6 +374,39 @@ fn controlled_channel(command: &AdapterCommand) -> Result<ChannelRef, ControlRes
         store.mark_controller_acted(&channel.call_actor_id);
     }
     Ok(channel)
+}
+
+/// How long a verb waits for the caller's answer to the engine's offer: the
+/// 64*T1 the 2xx is retransmitted for (RFC 3261 §17.1.1.1), plus a second.
+const DELAYED_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
+
+/// Hold a verb that needs the call's engine call until the caller has answered
+/// the offer the engine made for its 2xx (an `answer` on an INVITE with no SDP,
+/// RFC 3261 §13.2.1). The engine takes nothing but the answer and a delete
+/// before that (`offer-local-pending`), so a controller that answers and then
+/// plays, records or dials is sequenced after the ACK instead of refused.
+/// `None` when it need not wait, or the wait is over: the call is then answered
+/// or gone, and the verb finds out which.
+async fn hold_for_delayed_answer(command: &AdapterCommand) -> Option<ControlResult> {
+    if !(is_media_verb(&command.verb) || command.verb == "dial") {
+        return None;
+    }
+    let ResolvedTarget::Channel(channel) = &command.target else {
+        return None;
+    };
+    let mut answered = crate::b2bua::actor::global_call_store()?
+        .pending_local_offer_wait(&channel.call_actor_id)?;
+    // The sender is dropped when the answer is applied or the call ends, which
+    // is what ends the wait; nothing is ever sent on it.
+    match tokio::time::timeout(DELAYED_ANSWER_WAIT, answered.changed()).await {
+        Ok(_) => None,
+        Err(_) => Some(ControlResult::error(
+            ControlErrorCode::InvalidState,
+            "the caller has not answered the media engine's offer (its INVITE carried no SDP, \
+             and its ACK has not brought the answer)"
+                .to_string(),
+        )),
+    }
 }
 
 /// Dispatch one synchronous SIP verb (the imperative B2BUA rail is non-blocking)

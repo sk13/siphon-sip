@@ -358,21 +358,85 @@ pub(super) fn process_timer_actions_with_followups(
     transport: Option<Transport>,
     connection_id: Option<ConnectionId>,
     source_local_addr: Option<SocketAddr>,
-    mut followups: Vec<Bytes>,
+    followups: Vec<Bytes>,
     state: &DispatcherState,
 ) {
+    process_timer_actions_marked(
+        actions,
+        key,
+        destination,
+        transport,
+        connection_id,
+        source_local_addr,
+        followups,
+        false,
+        state,
+    );
+}
+
+/// [`process_timer_actions`] for the response a proxy passes upstream: the
+/// message the transaction sends is one lawful intercept recorded when it
+/// arrived from the downstream branch.
+pub(super) fn process_relayed_timer_actions(
+    actions: &[Action],
+    key: &TransactionKey,
+    destination: Option<SocketAddr>,
+    transport: Option<Transport>,
+    connection_id: Option<ConnectionId>,
+    source_local_addr: Option<SocketAddr>,
+    state: &DispatcherState,
+) {
+    process_timer_actions_marked(
+        actions,
+        key,
+        destination,
+        transport,
+        connection_id,
+        source_local_addr,
+        Vec::new(),
+        true,
+        state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_timer_actions_marked(
+    actions: &[Action],
+    key: &TransactionKey,
+    destination: Option<SocketAddr>,
+    transport: Option<Transport>,
+    connection_id: Option<ConnectionId>,
+    source_local_addr: Option<SocketAddr>,
+    mut followups: Vec<Bytes>,
+    relayed: bool,
+    state: &DispatcherState,
+) {
+    // A registrant's REGISTER is only re-sent while the registrant still owns
+    // it (one cheap branch, for REGISTER client transactions alone).
+    let registrant_owned = super::registrant::is_register_branch(&key.branch);
     for action in actions {
         match action {
             Action::SendMessage(message) => {
+                if registrant_owned
+                    && destination.is_some()
+                    && super::registrant::registrant_send_refused(
+                        key,
+                        message.headers.get("Call-ID").map(String::as_str),
+                        state,
+                    )
+                {
+                    return;
+                }
                 if let (Some(dest), Some(trans)) = (destination, transport) {
                     let conn_id = connection_id.unwrap_or_default();
                     if followups.is_empty() {
-                        send_message_from(
+                        send_message_marked(
                             message.clone(),
                             trans,
                             dest,
                             conn_id,
                             source_local_addr,
+                            relayed,
                             state,
                         );
                     } else {
@@ -389,6 +453,16 @@ pub(super) fn process_timer_actions_with_followups(
                 }
             }
             Action::SendFrame(frame) => {
+                if registrant_owned
+                    && destination.is_some()
+                    && super::registrant::registrant_send_refused(
+                        key,
+                        super::registrant::call_id_of_frame(frame).as_deref(),
+                        state,
+                    )
+                {
+                    return;
+                }
                 // A client transaction's Timer A / Timer E retransmit: the
                 // octets that already went out, re-emitted verbatim
                 // (RFC 3261 §17.1.1.2 / §17.1.2.2). No serialize, and byte
@@ -438,6 +512,11 @@ pub(super) fn process_timer_actions_with_followups(
                         source_local_addr,
                     }),
                 );
+                // Inserted after the registrant ended the transaction (an
+                // action produced before it, executed after): nothing may stay.
+                if registrant_owned && !state.transaction_manager.contains(key) {
+                    state.timer_wheel.remove(&format!("{}:{:?}", key, name));
+                }
             }
             Action::CancelTimer(name) => {
                 let timer_id = format!("{}:{:?}", key, name);

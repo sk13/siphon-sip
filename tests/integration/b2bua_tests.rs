@@ -870,6 +870,7 @@ fn media_session_store_lifecycle() {
         ws_uri: None,
         ws_tee: None,
         ws_bridge_attached: false,
+        ws_split_attached: false,
         bridge_sides: None,
         created_at: std::time::Instant::now(),
     };
@@ -3115,6 +3116,7 @@ fn route(router: &siphon::transport::OutboundRouter, event: &siphon::b2bua::retr
     if let siphon::b2bua::retransmit::Due::Send { data, target, .. } = event {
         router
             .send(siphon::transport::OutboundMessage {
+                relayed: false,
                 followups: None,
                 connection_id: target.connection_id,
                 transport: target.transport,

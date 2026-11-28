@@ -31,6 +31,7 @@ from siphon_sdk.cdr import CallDetailRecord
 from siphon_sdk.lcr import Route
 from siphon_sdk.smpp import MockSmpp
 from siphon_sdk.http import MockHttp
+from siphon_sdk.ws_split import _WsSplitMixin
 
 
 def _strip_nameaddr(value: str) -> str:
@@ -3074,25 +3075,45 @@ class MockB2bua:
         """Register handler for an in-dialog INFO (RFC 6086) on a call siphon
         answered itself, or from either party of a bridged call.
 
-        Handler signature: ``(call, request) -> None``.
+        Handler signature: ``(call, request) -> None``, or
+        ``(call, request, leg) -> None``. ``leg`` is passed only to a handler
+        that declares it (a ``leg`` parameter or ``**kwargs``): ``"caller"``
+        for an INFO from the A-leg party, ``"callee"`` from the B-leg party,
+        the names ``b2bua.send_info(leg=)`` takes. Unlike comparing the INFO's
+        Call-ID with ``call.call_id`` it holds under ``call.keep_call_id()``.
 
-        Read ``request.body`` and ``request.content_type``; answer with
-        ``request.set_reply_body(body, content_type)`` (optional) and
+        Read ``request.body``, ``request.content_type`` and
+        ``request.get_header("Info-Package")``; answer with
+        ``request.set_reply_body(body, content_type)`` (optional),
+        ``request.set_reply_header(name, value)`` (optional) and
         ``request.reply(code, reason)``, a final status. Without a handler,
-        or when it answers nothing, siphon answers a bare ``200 OK``. A
+        or when it answers nothing, siphon answers a bare ``200 OK`` on a call
+        with no far leg and relays the INFO on one with a far leg. A
         retransmission gets the same response without running the handler
         again. On a call with a far leg the handler sees an INFO from either
-        party; one it answers is not relayed, one it leaves is relayed.
+        party; one it answers is not relayed, one it leaves is relayed. A DTMF
+        INFO is surfaced to ``@rtpengine.on_dtmf`` whichever way it goes.
+
+        ``call.state`` is the call's own: ``"calling"``, ``"ringing"`` or
+        ``"answered"`` (an INFO before the answer is possible on an early
+        dialog, and a script may refuse it).
+
+        An ``async def`` handler that starts follow-up work replies first and
+        then ``asyncio.create_task(...)``; the answer goes out when the
+        handler returns.
 
         Example::
 
             @b2bua.on_info
-            async def info(call, request):
+            async def info(call, request, leg):
                 if request.content_type == "application/example+xml":
                     request.set_reply_body(b"<ok/>", "application/example+xml")
                     request.reply(200, "OK")
                 else:
                     request.reply(415, "Unsupported Media Type")
+
+        In the SDK, ``SipTestHarness.send_info()`` delivers an INFO to the
+        handlers and returns the answer.
         """
         is_async = asyncio.iscoroutinefunction(fn)
         _registry.register("b2bua.on_info", None, fn, is_async)
@@ -5744,7 +5765,22 @@ def _resolve_play_source(
     return "db-id"
 
 
-class MockRtpEngine:
+def _check_typed_profile(profile: Optional[str]) -> None:
+    """Refuse a ``profile=`` that names a generated ``base#webrtc-...`` form.
+
+    ``#`` is reserved in a profile name: ``base#webrtc-offer``, ``-answer`` and
+    ``-both`` are what siphon resolves a ``webrtc: auto`` profile to, and a
+    script names the base. The runtime raises ``ValueError``, and so does the
+    mock, before it records anything.
+    """
+    if profile is not None and "#" in profile:
+        raise ValueError(
+            f"unknown RTP profile '{profile}': '#' is reserved for the forms a "
+            "webrtc: auto profile resolves to; name the base profile"
+        )
+
+
+class MockRtpEngine(_WsSplitMixin):
     """Mock RTPEngine namespace — records media operations for assertions.
 
     Example::
@@ -5768,6 +5804,11 @@ class MockRtpEngine:
 
     Valid profiles: ``"srtp_to_rtp"``, ``"ws_to_rtp"``, ``"wss_to_rtp"``,
     ``"rtp_passthrough"``.
+
+    A ``profile=`` names a built-in or ``media.profiles`` entry. ``#`` is
+    reserved in a profile name: ``base#webrtc-offer``, ``-answer`` and ``-both``
+    are what siphon resolves a ``webrtc: auto`` profile to, and a script that
+    names one gets a ``ValueError``. Name ``base`` instead.
     """
 
     def __init__(self) -> None:
@@ -5830,6 +5871,7 @@ class MockRtpEngine:
         self._conference_dtmf_supported: bool = True
         self._conference_seat_refusal: Optional[str] = None
         self._active_speaker_handlers: list[dict[str, Any]] = []
+        self._ws_split_init()
         self.media_scopes: list[tuple[str, Optional[str]]] = []
         """``(operation, scope)`` per media verb (offer, answer, delete, delete_call,
         and every verb that addresses a call's media): the per-call scope the verb
@@ -6043,6 +6085,7 @@ class MockRtpEngine:
             # arrived in another dialog, then hand its answer back raw.
             sdp = await rtpengine.offer((call_id, far_tag), sdp=new_sdp)
         """
+        _check_typed_profile(profile)
         # Validate before recording anything: the runtime refuses these before
         # a command reaches the engine.
         scope = _media_scope(scope, (request,), "offer")
@@ -6191,6 +6234,7 @@ class MockRtpEngine:
                 sdp = await rtpengine.answer(call, sdp=far_sdp)
                 call.answer(200, "OK", body=sdp, content_type="application/sdp")
         """
+        _check_typed_profile(profile)
         # Validate before recording anything: the runtime refuses these before
         # a command reaches the engine.
         scope = _media_scope(scope, (reply, call), "answer")
@@ -6232,7 +6276,15 @@ class MockRtpEngine:
                 profile = "rtp_passthrough"
         self.operations.append(("answer", profile))
         self.media_scopes.append(("answer", scope))
-        self.ws_uris.append(("answer", self._resolve_ws_uri(ws_uri, call or reply)))
+        self._track_answered(_resolve_media_target(call if call is not None else reply)[0], scope=scope)
+        resolved_ws_uri = self._resolve_ws_uri(ws_uri, call or reply)
+        self.ws_uris.append(("answer", resolved_ws_uri))
+        if resolved_ws_uri is not None:
+            # A takeover negotiated at offer/answer: the engine refuses a split
+            # over it, and it goes with the call like an attached one.
+            self._record_takeover(
+                _resolve_media_target(call if call is not None else reply)[0], scope, True
+            )
         self.media_overrides.append(("answer", _media_overrides(
             beep_detection, beep_cadence_guard_ms, ws_sample_rate,
             ws_tee_sample_rate, ws_vad_engine, ws_vad_min_speech_ms,
@@ -6319,6 +6371,7 @@ class MockRtpEngine:
                     call.answer(200, "OK", body=sdp, content_type="application/sdp")
                     await rtpengine.play_media(call, file="/prompts/welcome.wav")
         """
+        _check_typed_profile(profile)
         scope = _media_scope(scope, (call,), "answer_local")
         self.media_scopes.append(("answer_local", scope))
         if profile is None and scope is not None:
@@ -6355,6 +6408,7 @@ class MockRtpEngine:
         answered_call_id, _ = _resolve_media_target(call)
         if answered_call_id:
             self._anchored_legs.setdefault(answered_call_id, set()).add(scope)
+        self._track_answered(answered_call_id, locally=True, scope=scope)
         self.ws_uris.append(("answer_local", resolved_ws_uri))
         self.media_overrides.append(("answer_local", _media_overrides(
             beep_detection, beep_cadence_guard_ms, ws_sample_rate,
@@ -6396,6 +6450,7 @@ class MockRtpEngine:
         self.media_scopes.append(("delete", scope))
         call_id, _ = _resolve_media_target(request)
         self._forget_legs(call_id, scope)
+        self._forget_call(call_id, scope)
         seated = self.conference_seat(call_id) if call_id else None
         if seated is not None:
             self._leave_seat(*seated)
@@ -6445,6 +6500,7 @@ class MockRtpEngine:
         scope = _media_scope(scope, (), "delete_call")
         self.media_scopes.append(("delete_call", scope))
         self._forget_legs(call_id, scope)
+        self._forget_call(call_id, scope)
         seated = self.conference_seat(call_id)
         if seated is not None:
             self._leave_seat(*seated)
@@ -7165,6 +7221,7 @@ class MockRtpEngine:
                 sdp = await rtpengine.conference_join("room-1", call)
                 call.answer(200, "OK", body=sdp, content_type="application/sdp")
         """
+        _check_typed_profile(profile)
         if not conference_id:
             raise ValueError("rtpengine.conference_join(conference_id) is empty")
         seat_role = self._conference_role(role, target, whisper_target)
@@ -7384,6 +7441,7 @@ class MockRtpEngine:
             # in @b2bua.on_answer(call, reply):
             await rtpengine.conference_answer(room, (call.call_id, tag), reply.body)
         """
+        _check_typed_profile(profile)
         if not conference_id:
             raise ValueError("rtpengine.conference_offer(conference_id) is empty")
         if not seat_tag or not re.fullmatch(r"[A-Za-z0-9.!%*_+`'~-]+", seat_tag):
@@ -7833,6 +7891,7 @@ class MockRtpEngine:
         Returns:
             The subscriber SDP as ``bytes``.
         """
+        _check_typed_profile(profile)
         scope = self._leg_scope(scope, None, call_id, "subscribe_request")
         self.operations.append(("subscribe_request", to_tag))
         self.media_calls.append({
@@ -7865,6 +7924,7 @@ class MockRtpEngine:
         only one is anchored, else the node's call. ``ValueError`` when
         invalid, or on a B2BUA ``Call``.
         """
+        _check_typed_profile(profile)
         scope = self._leg_scope(scope, None, call_id, "subscribe_answer")
         self.operations.append(("subscribe_answer", to_tag))
         self.media_calls.append({
@@ -8087,6 +8147,7 @@ class MockRtpEngine:
         ws_uri = self._expand_ws_uri(ws_uri, target)
         call_id, from_tag = _resolve_media_target(target)
         scope = self._leg_scope(scope, target, call_id, "attach_ws_bridge")
+        self._record_takeover(call_id, scope, True)
         self.operations.append(("attach_ws_bridge", ws_uri))
         self.media_calls.append({
             "op": "attach_ws_bridge",
@@ -8129,6 +8190,7 @@ class MockRtpEngine:
         """
         call_id, from_tag = _resolve_media_target(target)
         scope = self._leg_scope(scope, target, call_id, "detach_ws_bridge")
+        self._record_takeover(call_id, scope, False)
         self.operations.append(("detach_ws_bridge", None))
         self.media_calls.append({
             "op": "detach_ws_bridge",
@@ -8874,6 +8936,9 @@ class MockRtpEngine:
         self._conference_seat_supported = True
         self._conference_dtmf_supported = True
         self._conference_seat_refusal = None
+        self._anchored_legs.clear()
+        self.ws_uris.clear()
+        self._ws_split_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -10314,7 +10379,10 @@ class MockRegistration:
         The handler receives ``(aor, event_type, state)`` where:
           - ``aor``: str -- Address of Record (e.g. "sip:trunk@carrier.com")
           - ``event_type``: str -- ``"registered"``, ``"refreshed"``,
-            ``"failed"``, ``"deregistered"``, ``"awaiting_address"`` (the
+            ``"failed"``, ``"deregistered"``, ``"stood_down"`` (a registrant
+            source's trunk stopped registering when its ``hold_secs`` ran out
+            with the source unreadable; nothing was sent),
+            ``"awaiting_address"`` (the
             entry needs an address of its own and has none: added with
             ``require_local_addr=True`` and no ``local_addr``, or its address
             taken away with ``set_local_addr(aor, None)``), or ``"snapshot"``

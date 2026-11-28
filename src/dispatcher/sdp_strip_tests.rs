@@ -483,7 +483,8 @@ pub(super) fn dial_callee(dispatcher: &TestDispatcher, call_id: &str, invite: &S
             None,
             None,
             &[],
-            &dispatcher.state,
+            false,
+            &dispatcher.state
         ),
         "the callee was not dialled"
     );
@@ -1147,6 +1148,7 @@ async fn the_strip_runs_on_the_sdp_the_media_engine_returns() {
         ws_uri: None,
         ws_tee: None,
         ws_bridge_attached: false,
+        ws_split_attached: false,
         bridge_sides: None,
         created_at: std::time::Instant::now(),
     });

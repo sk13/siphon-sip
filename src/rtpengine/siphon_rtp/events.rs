@@ -14,7 +14,8 @@ use super::super::events::{
     ActiveSpeakerEvent, BeepDetectedEvent, CallLegSummary, CallSummary, DtmfEvent, MediaLeg,
     MediaStartedEvent, PlayEndReason as SiphonPlayEndReason, PlayFinishedEvent, RecordingFinished,
     RtpEngineEvent, TextEvent, TextStreamStats, WsBridgeEndReason, WsBridgeEnded, WsBridgeStarted,
-    WsTeeEndReason, WsTeeEnded, WsTeeStarted, X3EndedEvent, X3LossEvent, X3StartedEvent,
+    WsSplitEnded, WsSplitStarted, WsTeeEndReason, WsTeeEnded, WsTeeStarted, X3EndedEvent,
+    X3LossEvent, X3StartedEvent,
 };
 use super::ws_tee_direction_from_proto;
 
@@ -89,6 +90,7 @@ pub(super) fn convert_event(event: Event) -> RtpEngineEvent {
             reason: match reason {
                 siphon_rtp_proto::MediaTimeoutReason::NoMedia => "no_media",
                 siphon_rtp_proto::MediaTimeoutReason::HeldTooLong => "held_too_long",
+                siphon_rtp_proto::MediaTimeoutReason::Unknown => "unknown",
                 // The reason set can grow; an unrecognised one is still a
                 // timeout, and naming it that is better than refusing to build.
                 _ => "unknown",
@@ -214,6 +216,19 @@ pub(super) fn convert_event(event: Event) -> RtpEngineEvent {
             stream_id,
             reason: ws_bridge_end_reason_from_proto(reason),
         }),
+        Event::WsSplitStarted(started) => RtpEngineEvent::WsSplitStarted(WsSplitStarted {
+            call_id: started.call_id,
+            from_tag: started.from_tag,
+            stream_id: started.stream_id,
+            ws_uri: started.ws_uri,
+            sample_rate: started.sample_rate,
+        }),
+        Event::WsSplitEnded(ended) => RtpEngineEvent::WsSplitEnded(WsSplitEnded {
+            call_id: ended.call_id,
+            from_tag: ended.from_tag,
+            stream_id: ended.stream_id,
+            reason: ws_split_end_reason_name(ended.reason),
+        }),
         Event::BeepDetected {
             call_id,
             from_tag,
@@ -278,7 +293,7 @@ pub(super) fn convert_event(event: Event) -> RtpEngineEvent {
             // `X3EndReason` is `#[non_exhaustive]`, so it is rendered rather
             // than mirrored: a reason this build has not heard of still means
             // delivery stopped, and the counts are what the record needs.
-            reason: format!("{reason:?}"),
+            reason: x3_end_reason_name(reason),
             // Only a controller-driven detach is an orderly end. A reason this
             // build does not recognise is treated as *not* orderly, because
             // assuming otherwise would silently downgrade a new failure mode
@@ -331,6 +346,15 @@ pub(super) fn convert_event(event: Event) -> RtpEngineEvent {
     }
 }
 
+/// An X3 end reason as a string for scripts and controllers: the variant
+/// name, with a reason the proto crate could not name rendered `unknown`.
+fn x3_end_reason_name(reason: X3EndReason) -> String {
+    match reason {
+        X3EndReason::Unknown => "unknown".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Map the proto tee end-reason onto siphon's own enum.
 ///
 /// `WsTeeEndReason` is `#[non_exhaustive]` upstream. The wildcard maps to
@@ -347,6 +371,9 @@ pub(super) fn ws_tee_end_reason_from_proto(reason: ProtoWsTeeEndReason) -> WsTee
         ProtoWsTeeEndReason::ServerStopped => WsTeeEndReason::ServerStopped,
         ProtoWsTeeEndReason::CallEnded => WsTeeEndReason::CallEnded,
         ProtoWsTeeEndReason::TransportError => WsTeeEndReason::TransportError,
+        // A reason the proto crate itself could not name: still handed to the
+        // script, as "unknown", and still counted unexpected.
+        ProtoWsTeeEndReason::Unknown => WsTeeEndReason::Other("unknown"),
         _ => WsTeeEndReason::TransportError,
     }
 }
@@ -375,6 +402,7 @@ pub(super) fn recording_end_reason_from_proto(
         RecordingEndReason::Silence => "silence",
         RecordingEndReason::CallEnded => "call_ended",
         RecordingEndReason::Error => "error",
+        RecordingEndReason::Unknown => "unknown",
         _ => "unknown",
     }
 }
@@ -385,6 +413,8 @@ pub(super) fn play_end_reason_from_proto(reason: PlayEndReason) -> SiphonPlayEnd
         PlayEndReason::Stopped => SiphonPlayEndReason::Stopped,
         PlayEndReason::Superseded => SiphonPlayEndReason::Superseded,
         PlayEndReason::Error => SiphonPlayEndReason::Error,
+        // Not `Completed`: an unnamed ending was not heard in full.
+        PlayEndReason::Unknown => SiphonPlayEndReason::Other("unknown"),
         _ => SiphonPlayEndReason::Error,
     }
 }
@@ -406,7 +436,22 @@ pub(super) fn ws_bridge_end_reason_from_proto(reason: ProtoWsBridgeEndReason) ->
         ProtoWsBridgeEndReason::ServerStopped => WsBridgeEndReason::ServerStopped,
         ProtoWsBridgeEndReason::CallEnded => WsBridgeEndReason::CallEnded,
         ProtoWsBridgeEndReason::TransportError => WsBridgeEndReason::TransportError,
+        ProtoWsBridgeEndReason::Unknown => WsBridgeEndReason::Other("unknown"),
         _ => WsBridgeEndReason::TransportError,
+    }
+}
+
+/// A split's end reason as the engine spells it on the wire.
+///
+/// The name is read off the type's wire form rather than from a `match`
+/// whose wildcard would have to invent one; the wire form is what a script and
+/// a controller are told. `WsSplitEndReason` is `#[non_exhaustive]` upstream,
+/// and since 0.30 an unrecognised reason decodes to `Unknown`, which serialises as
+/// `unknown`.
+pub(crate) fn ws_split_end_reason_name(reason: siphon_rtp_proto::WsSplitEndReason) -> String {
+    match serde_json::to_value(reason) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "unknown".to_string(),
     }
 }
 

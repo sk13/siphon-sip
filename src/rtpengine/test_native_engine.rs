@@ -46,6 +46,15 @@ use tokio::net::TcpListener;
 
 use super::MediaBackend;
 
+mod offer_local;
+mod split;
+use offer_local::OfferLocalModel;
+pub(crate) use offer_local::{
+    NATIVE_ENGINE_ANSWER_REFUSALS, NATIVE_ENGINE_LOCAL_OFFER, NATIVE_ENGINE_OFFER_LOCAL,
+};
+use split::SplitModel;
+pub(crate) use split::NATIVE_ENGINE_WS_SPLIT;
+
 /// The SDP answer the engine returns for every `answer_local`: its own address,
 /// so a test can tell the engine's answer from any SDP a peer sent.
 pub(crate) const NATIVE_ENGINE_ANSWER: &str = concat!(
@@ -172,6 +181,9 @@ pub(crate) struct NativeCommand {
     /// The delivery an `attach_x3` asked for, or the one a `detach_x3` named
     /// with all three selectors. `None` on a detach of the whole call.
     pub(crate) x3_delivery: Option<crate::rtpengine::events::X3Delivery>,
+    /// The `sample_rate` an `attach_ws_split` asked for; `None` when it named
+    /// none or the command is another.
+    pub(crate) sample_rate: Option<u32>,
 }
 
 /// What a recorded command carried, before the engine decides on it.
@@ -186,6 +198,7 @@ struct Recorded {
     sources: Vec<String>,
     channels: Option<String>,
     x3_delivery: Option<crate::rtpengine::events::X3Delivery>,
+    sample_rate: Option<u32>,
 }
 
 /// What the engine makes of a command on a call `offer_far` grew (or the
@@ -285,6 +298,7 @@ impl Recorded {
             scope,
             profile: self.profile,
             x3_delivery: self.x3_delivery,
+            sample_rate: self.sample_rate,
         }
     }
 
@@ -300,6 +314,7 @@ impl Recorded {
             sources: Vec::new(),
             channels: None,
             x3_delivery: None,
+            sample_rate: None,
         }
     }
 }
@@ -550,6 +565,10 @@ impl X3Model {
         match command {
             Command::Delete { .. } if refuse_next("delete") => {
                 Some("delete: refused for the test".to_string())
+            }
+            // The call is not there to detach from, as after siphon's `delete`.
+            Command::DetachX3 { call_id, .. } if refuse_next("detach_x3") => {
+                Some(format!("unknown call: {call_id}"))
             }
             Command::ConferenceLeave { .. } if refuse_next("conference_leave") => {
                 Some("conference_leave: refused for the test".to_string())
@@ -847,6 +866,13 @@ fn recording_command(command: &Command) -> (Option<Recorded>, Option<String>, bo
             false,
             true,
         ),
+        // The engine's own offer for a call whose INVITE carried no SDP.
+        Command::OfferLocal { .. } => (
+            OfferLocalModel::record(command),
+            Some(NATIVE_ENGINE_LOCAL_OFFER.to_string()),
+            true,
+            false,
+        ),
         _ => (None, None, false, false),
     }
 }
@@ -868,18 +894,49 @@ fn seat_refusal(command: &Command) -> Option<String> {
 }
 
 /// Wait while a test holds the answers of the command's kind: an
-/// `answer_local`'s, or a `delete`'s.
-async fn held_answer(
-    command: &Command,
-    answers_open: &mut tokio::sync::watch::Receiver<bool>,
-    deletes_open: &mut tokio::sync::watch::Receiver<bool>,
-) {
+/// `answer_local`'s (or `offer_local`'s, or `offer`'s), a `delete`'s, or an
+/// `attach_x3`'s.
+async fn held_answer(command: &Command, gates: &mut [tokio::sync::watch::Receiver<bool>; 3]) {
+    let [answers_open, deletes_open, attaches_open] = gates;
     let gate = match command {
-        Command::AnswerLocal { .. } => answers_open,
+        Command::AnswerLocal { .. }
+        | Command::OfferLocal { .. }
+        | Command::Offer { .. }
+        | Command::Answer { .. } => answers_open,
         Command::Delete { .. } => deletes_open,
+        Command::AttachX3 { .. } => attaches_open,
         _ => return,
     };
     let _ = gate.wait_for(|open| *open).await;
+}
+
+/// The next request on `stream` and the `scope` its frame carries, or `None`
+/// once the client has gone or sent what is not a request.
+async fn next_request(
+    stream: &mut tokio::net::TcpStream,
+    buffer: &mut Vec<u8>,
+) -> Option<(Request, Option<String>)> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match frame::decode::<serde_json::Value>(buffer) {
+            Ok(Some((value, consumed))) => {
+                buffer.drain(..consumed);
+                let scope = value
+                    .get("scope")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                return serde_json::from_value::<Request>(value)
+                    .ok()
+                    .map(|request| (request, scope));
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
 }
 
 /// The `play_id` the engine hands the first playback it accepts; each later one
@@ -892,12 +949,14 @@ pub(crate) struct NativeTestEngine {
     commands: Arc<Mutex<Vec<NativeCommand>>>,
     live: LiveCalls,
     x3: Arc<X3Model>,
-    /// Open (the default) lets `answer_local` answer; closed holds every answer
-    /// until it opens, so a test can act while a set-up is provably pending.
-    answers: tokio::sync::watch::Sender<bool>,
-    /// The same for `delete`: closed, a delete is acted on and its answer
-    /// held, so a test can report something while the command is out.
-    deletes: tokio::sync::watch::Sender<bool>,
+    split: Arc<SplitModel>,
+    offer_local: Arc<OfferLocalModel>,
+    /// Gates on the answers of `answer_local`, `delete` and `attach_x3`, in
+    /// that order. Open (the default) answers; closed holds every answer until
+    /// it opens, so a test can act while a command is provably out: report an
+    /// end (a delete is acted on and its answer held), or withdraw a warrant
+    /// (the engine holds the delivery of an attach whose answer is held).
+    gates: [tokio::sync::watch::Sender<bool>; 3],
 }
 
 /// The calls the engine holds, keyed the way the engine keys a call:
@@ -947,6 +1006,25 @@ impl NativeTestEngine {
         NativeTestEngine::start_with_features(&features).await
     }
 
+    /// [`NativeTestEngine::start`] for a siphon-rtp 0.29.0, which lists
+    /// `ws_split`: it takes `attach_ws_split` / `detach_ws_split` on a call it
+    /// holds and keeps the events it would have sent
+    /// ([`NativeTestEngine::take_split_events`]).
+    pub(crate) async fn start_with_ws_split() -> NativeTestEngine {
+        let mut features = NATIVE_ENGINE_FEATURES.to_vec();
+        features.push(NATIVE_ENGINE_WS_SPLIT);
+        NativeTestEngine::start_with_features(&features).await
+    }
+
+    /// [`NativeTestEngine::start`] for a siphon-rtp 0.30.0, which lists
+    /// `offer_local`: it makes its own offer for a call whose INVITE carried
+    /// no SDP and waits for the caller's answer.
+    pub(crate) async fn start_with_offer_local() -> NativeTestEngine {
+        let mut features = NATIVE_ENGINE_FEATURES.to_vec();
+        features.push(NATIVE_ENGINE_OFFER_LOCAL);
+        NativeTestEngine::start_with_features(&features).await
+    }
+
     /// [`NativeTestEngine::start`] for an engine whose `node_info` lists
     /// `features`: one from before a verb leaves the verb's feature out.
     pub(crate) async fn start_with_features(features: &[&str]) -> NativeTestEngine {
@@ -966,8 +1044,13 @@ impl NativeTestEngine {
         let local: LiveCalls = Arc::new(Mutex::new(HashSet::new()));
         let x3 = Arc::new(X3Model::listing(&features));
         let x3_model = Arc::clone(&x3);
+        let split = Arc::new(SplitModel::default());
+        let split_model = Arc::clone(&split);
+        let offer_local = Arc::new(OfferLocalModel::default());
+        let offer_local_model = Arc::clone(&offer_local);
         let (answers, answers_open) = tokio::sync::watch::channel(true);
         let (deletes, deletes_open) = tokio::sync::watch::channel(true);
+        let (attaches, attaches_open) = tokio::sync::watch::channel(true);
         let next_play_id = Arc::new(std::sync::atomic::AtomicU64::new(
             NATIVE_ENGINE_FIRST_PLAY_ID,
         ));
@@ -979,34 +1062,18 @@ impl NativeTestEngine {
                 let grown = Arc::clone(&grown);
                 let local = Arc::clone(&local);
                 let x3 = Arc::clone(&x3_model);
+                let split = Arc::clone(&split_model);
+                let offer_local = Arc::clone(&offer_local_model);
                 let next_play_id = Arc::clone(&next_play_id);
-                let mut answers_open = answers_open.clone();
-                let mut deletes_open = deletes_open.clone();
+                let mut gates = [
+                    answers_open.clone(),
+                    deletes_open.clone(),
+                    attaches_open.clone(),
+                ];
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
-                    let mut chunk = [0u8; 4096];
                     loop {
-                        let request = loop {
-                            match frame::decode::<serde_json::Value>(&buffer) {
-                                Ok(Some((value, consumed))) => {
-                                    buffer.drain(..consumed);
-                                    let scope = value
-                                        .get("scope")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_string);
-                                    match serde_json::from_value::<Request>(value) {
-                                        Ok(request) => break Some((request, scope)),
-                                        Err(_) => break None,
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(_) => break None,
-                            }
-                            match stream.read(&mut chunk).await {
-                                Ok(0) | Err(_) => break None,
-                                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
-                            }
-                        };
+                        let request = next_request(&mut stream, &mut buffer).await;
                         let Some((request, scope)) = request else {
                             return;
                         };
@@ -1029,11 +1096,14 @@ impl NativeTestEngine {
                             .as_ref()
                             .and_then(|grown| grown.refusal.clone())
                             .or_else(|| seat_refusal(&request.command))
-                            .or_else(|| x3.refusal(&request.command, &scope, &local, &grown));
+                            .or_else(|| x3.refusal(&request.command, &scope, &local, &grown))
+                            .or_else(|| split.refusal(&request.command, &scope))
+                            .or_else(|| offer_local.refusal(&request.command, &scope));
                         let on_seat = x3.names_seat(&request.command);
                         if let Ok(mut local) = local.lock() {
                             match &request.command {
-                                Command::AnswerLocal { call_id, .. } => {
+                                Command::AnswerLocal { call_id, .. }
+                                | Command::OfferLocal { call_id, .. } => {
                                     local.insert((scope.clone(), call_id.clone()));
                                 }
                                 Command::Offer { call_id, .. }
@@ -1092,12 +1162,13 @@ impl NativeTestEngine {
                             Command::Answer {
                                 call_id,
                                 from_tag,
+                                to_tag,
                                 profile,
                                 sdp,
-                                ..
                             } => (
                                 Some(Recorded {
                                     profile: Some(profile.clone()),
+                                    detail: Some(to_tag.clone()),
                                     ..Recorded::new("answer", call_id, from_tag)
                                 }),
                                 Some(native_engine_sdp(
@@ -1180,6 +1251,10 @@ impl NativeTestEngine {
                             Command::ConferenceSeat { .. }
                             | Command::ConferenceJoin { .. }
                             | Command::ConferenceLeave { .. } => seat_command(&request.command),
+                            // A split on a call the engine holds.
+                            Command::AttachWsSplit(_) | Command::DetachWsSplit(_) => {
+                                (SplitModel::record(&request.command), None, false, true)
+                            }
                             // A recording or a tee, or nothing the engine records.
                             _ => recording_command(&request.command),
                         };
@@ -1203,6 +1278,8 @@ impl NativeTestEngine {
                             recording_id_for(&request.command, refused, &next_play_id);
                         if !refused && refusal.is_none() {
                             x3.accepted(&request.command, &scope);
+                            split.accepted(&request.command, &scope);
+                            offer_local.accepted(&request.command, &scope);
                         }
                         let unknown_call = record
                             .as_ref()
@@ -1231,7 +1308,7 @@ impl NativeTestEngine {
                                 video_declined: None,
                             },
                         };
-                        held_answer(&request.command, &mut answers_open, &mut deletes_open).await;
+                        held_answer(&request.command, &mut gates).await;
                         let Ok(bytes) = frame::encode(&Response {
                             id: request.id,
                             result,
@@ -1250,8 +1327,9 @@ impl NativeTestEngine {
             commands,
             live,
             x3,
-            answers,
-            deletes,
+            split,
+            offer_local,
+            gates: [answers, deletes, attaches],
         }
     }
 
@@ -1269,6 +1347,35 @@ impl NativeTestEngine {
             .collect()
     }
 
+    /// The `ws_split_started` and `ws_split_ended` the engine would have sent
+    /// since this was last asked, oldest first.
+    pub(crate) fn take_split_events(&self) -> Vec<crate::rtpengine::events::RtpEngineEvent> {
+        self.split.take_events()
+    }
+
+    /// End the split on the unscoped `call_id` as the engine would on its own
+    /// (`reason`: the bot closed the socket, a failure): reported once, and the
+    /// call stays isolated until a detach.
+    pub(crate) fn end_split(&self, call_id: &str, reason: siphon_rtp_proto::WsSplitEndReason) {
+        self.split.end(&None, call_id, reason);
+    }
+
+    /// Refuse the next `attach_ws_split` with `token`
+    /// (`ws-split-renegotiation`, ...).
+    pub(crate) fn refuse_next_split(&self, token: &str) {
+        self.split.refuse_next(token);
+    }
+
+    /// How many calls made by `offer_local` still wait for their answer.
+    pub(crate) fn offer_local_pending_count(&self) -> usize {
+        self.offer_local.pending_calls()
+    }
+
+    /// How many calls the engine holds isolated by a split.
+    pub(crate) fn split_count(&self) -> usize {
+        self.split.count()
+    }
+
     /// How many content deliveries the engine holds.
     pub(crate) fn x3_delivery_count(&self) -> usize {
         self.x3
@@ -1280,15 +1387,25 @@ impl NativeTestEngine {
 
     /// Hold every `delete` answer until [`release_deletes`](Self::release_deletes).
     pub(crate) fn hold_deletes(&self) {
-        self.deletes.send_replace(false);
+        self.gates[1].send_replace(false);
     }
 
     /// Answer the held `delete`s, and every one after.
     pub(crate) fn release_deletes(&self) {
-        self.deletes.send_replace(true);
+        self.gates[1].send_replace(true);
     }
 
-    /// Refuse the next `delete` or `conference_leave` (`verb`), leaving the
+    /// Hold every `attach_x3` answer until [`release_attaches`](Self::release_attaches).
+    pub(crate) fn hold_attaches(&self) {
+        self.gates[2].send_replace(false);
+    }
+
+    /// Answer the held `attach_x3`s, and every one after.
+    pub(crate) fn release_attaches(&self) {
+        self.gates[2].send_replace(true);
+    }
+
+    /// Refuse the next `delete`, `conference_leave` or `detach_x3` (`verb`), leaving the
     /// call or the seat as it is.
     pub(crate) fn refuse_next(&self, verb: &'static str) {
         if let Ok(mut verbs) = self.x3.refuse_next.lock() {
@@ -1306,12 +1423,12 @@ impl NativeTestEngine {
 
     /// Hold every `answer_local` answer until [`release_answers`](Self::release_answers).
     pub(crate) fn hold_answers(&self) {
-        self.answers.send_replace(false);
+        self.gates[0].send_replace(false);
     }
 
     /// Answer the held `answer_local`s, and every one after.
     pub(crate) fn release_answers(&self) {
-        self.answers.send_replace(true);
+        self.gates[0].send_replace(true);
     }
 
     /// Whether the engine holds the unscoped `call_id`: created and not
@@ -1353,6 +1470,14 @@ impl NativeTestEngine {
             super::SiphonRtpClientSet::new(vec![(self.address, 2000, 1)], None, 5_000, event_tx)
                 .expect("a native engine set");
         Arc::new(MediaBackend::SiphonRtp(set))
+    }
+
+    /// Every command the engine has been sent so far, in order.
+    pub(crate) fn all_commands(&self) -> Vec<NativeCommand> {
+        self.commands
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
     }
 
     /// Every command of kind `name` the engine has been sent so far, in order.

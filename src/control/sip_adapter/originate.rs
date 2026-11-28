@@ -313,7 +313,7 @@ pub(super) fn originate_on(
         bus.remove_channel(channel_id);
         return ControlResult::error(
             ControlErrorCode::Unavailable,
-            "the originated call vanished before its INVITE could be sent",
+            "the INVITE could not be sent: the call vanished or the transport refused it",
         );
     }
 
@@ -668,6 +668,11 @@ pub(super) fn parse_originate_media(
         }),
         (None, true) if content_type.is_some() => Err(
             "originate args.content_type needs args.body — args.media=true sends an offerless INVITE"
+                .to_string(),
+        ),
+        (None, true) if args.get("profile").and_then(|value| value.as_str()).is_some_and(|name| name.contains('#')) => Err(
+            "originate args.profile names no media profile: '#' is reserved for the forms a \
+             `webrtc: auto` profile resolves to"
                 .to_string(),
         ),
         (None, true) => Ok(crate::dispatcher::OriginateMedia::Anchor {

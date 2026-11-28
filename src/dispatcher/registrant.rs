@@ -75,16 +75,18 @@ fn handle_answer(
         }
     };
 
+    // The fetch before a de-REGISTER, or the de-REGISTER itself, of a removed
+    // entry or of one shutting down: the removal path answers it, challenge
+    // included (see `registrant::removed`).
+    if registrant.is_deregistering(&call_id) {
+        handle_removed_entry_answer(registrant, message, status_code, &call_id, state);
+        return;
+    }
+
     let aor = match registrant.find_by_call_id(&call_id) {
         Some(aor) => aor,
         None => {
-            // The answer to the de-REGISTER of a removed entry: its SA sets
-            // go now (TS 24.229 5.1.1.6.1). Any final answer ends it.
-            if status_code >= 200 && registrant.finish_teardown(&call_id) {
-                debug!(call_id = %call_id, "removed registrant's de-REGISTER answered, SA sets deleted");
-            } else {
-                debug!(call_id = %call_id, "registrant response: no matching entry");
-            }
+            handle_removed_entry_answer(registrant, message, status_code, &call_id, state);
             return;
         }
     };
@@ -182,18 +184,23 @@ fn handle_answer(
                 }
             }
 
-            registrant.handle_success(&aor, expires);
+            registrant.handle_success_for(&aor, &call_id, expires);
             // A REGISTER that was in flight at shutdown got its binding: clear
             // it at once, over the SA set the answer just settled.
             if deregistration == Deregistration::Owed {
-                let defaults =
-                    crate::registrant::EgressDefaults::new(state.local_addr, &state.listen_addrs);
+                let defaults = state_defaults(registrant, state);
                 if let Some(built) = registrant.take_owed_deregistration(&aor, defaults) {
                     send_registrant_request(registrant, &aor, &built, state);
                 }
             }
         }
         401 | 407 => {
+            // An answer to a registration this entry no longer is (stood down
+            // and back, replaced) is not answered with the new one's state.
+            if !registrant.holds_call_id(&aor, &call_id) {
+                debug!(aor = %aor, "registrant challenge for an earlier registration: ignored");
+                return;
+            }
             // Parse challenge header
             let header_name = if status_code == 401 {
                 "WWW-Authenticate"
@@ -205,7 +212,7 @@ fn handle_answer(
                 Some(raw) => raw.clone(),
                 None => {
                     warn!(aor = %aor, status_code, "registrant: {status_code} without {header_name}");
-                    registrant.handle_failure(&aor, status_code, retry_after);
+                    registrant.handle_failure_for(&aor, &call_id, status_code, retry_after);
                     return;
                 }
             };
@@ -232,8 +239,7 @@ fn handle_answer(
                 // IMS AKA entries run Milenage over the RAND/AUTN in the nonce;
                 // carrier-trunk entries use password digest. The IMS challenge
                 // always arrives as a 401 (WWW-Authenticate).
-                let defaults =
-                    crate::registrant::EgressDefaults::new(state.local_addr, &state.listen_addrs);
+                let defaults = state_defaults(registrant, state);
                 let built = if is_aka {
                     registrant.build_register_aka(
                         &aor,
@@ -259,15 +265,15 @@ fn handle_answer(
                     // from whichever socket was the default.
                     send_registrant_request(registrant, &aor, &built, state);
                 } else {
-                    registrant.handle_failure(&aor, status_code, retry_after);
+                    registrant.handle_failure_for(&aor, &call_id, status_code, retry_after);
                 }
             } else {
                 warn!(aor = %aor, "failed to parse digest challenge from {header_name}");
-                registrant.handle_failure(&aor, status_code, retry_after);
+                registrant.handle_failure_for(&aor, &call_id, status_code, retry_after);
             }
         }
         _ => {
-            registrant.handle_failure(&aor, status_code, retry_after);
+            registrant.handle_failure_for(&aor, &call_id, status_code, retry_after);
         }
     }
 }
@@ -310,7 +316,7 @@ pub(super) fn handle_registrant_ipsec_challenge(
     let verify = registrant.security_server_value(aor);
     let built = registrant.build_register_aka(
         aor,
-        crate::registrant::EgressDefaults::new(state.local_addr, &state.listen_addrs),
+        state_defaults(registrant, state),
         challenge,
         registrant.challenge_expires(aor),
         verify.as_deref(),
@@ -385,6 +391,21 @@ pub(super) fn handle_registrant_ipsec_challenge(
     let capture = TaskCapture::for_task(state, transport, Some(source));
     let registrant_task = Arc::clone(registrant);
     let aor_task = aor.to_string();
+    // What the set just installed is called, to delete it again if the
+    // registration ended while it was being installed.
+    let installed = sa.as_ref().map(|sa| {
+        (
+            crate::registrant::protected::SaDeletion {
+                address: registrant.ue_addr(aor),
+                key: crate::registrant::protected::UeSaKey {
+                    ue_port_c: sa.ue_port_c,
+                    spi_uc: sa.spi_uc,
+                    spi_us: sa.spi_us,
+                },
+            },
+            state.local_addr.ip(),
+        )
+    });
 
     tokio::spawn(async move {
         // The install below is a kernel round trip: shutdown, or the entry's
@@ -411,6 +432,17 @@ pub(super) fn handle_registrant_ipsec_challenge(
             registrant_task.handle_failure(&aor_task, 0, None);
             return;
         }
+        // The install was a kernel round trip: the registration may have ended
+        // (removed, shut down, past its hold) while it ran. The set just made
+        // goes again, and nothing is sent.
+        if !registrant_task.registration_live(&aor_task, &call_id) {
+            debug!(aor = %aor_task, "IPsec UE: registration ended during the SA install; not sent");
+            if let Some((deletion, process_ue_ip)) = installed {
+                registrant_task.queue_sa_deletions_for(deletion);
+                registrant_task.spawn_sa_deletions(&ipsec_manager, process_ue_ip);
+            }
+            return;
+        }
         // The set is installed, so the P-CSCF may connect to the protected
         // server port from now on, for an over-MTU request after the REGISTER
         // (RFC 3261 18.1.1): the listener is there before the REGISTER leaves,
@@ -426,6 +458,7 @@ pub(super) fn handle_registrant_ipsec_challenge(
         }
         let data = bytes::Bytes::from(retry_message.to_bytes());
         let outbound_message = crate::transport::OutboundMessage {
+            relayed: false,
             followups: None,
             connection_id: crate::transport::ConnectionId::default(),
             transport,
@@ -465,8 +498,21 @@ fn send_registrant_request(
     built: &crate::registrant::BuiltRegister,
     state: &DispatcherState,
 ) {
+    if let Err(error) = try_send_registrant_request(registrant, built, state) {
+        warn!(aor = %aor, %error, "registrant: REGISTER not sent");
+        registrant.handle_failure(aor, 0, None);
+    }
+}
+
+/// [`send_registrant_request`] without failing an entry when it cannot go.
+fn try_send_registrant_request(
+    registrant: &crate::registrant::RegistrantManager,
+    built: &crate::registrant::BuiltRegister,
+    state: &DispatcherState,
+) -> Result<(), String> {
     let data = bytes::Bytes::from(built.message.to_bytes());
     let message = crate::transport::OutboundMessage {
+        relayed: false,
         followups: None,
         connection_id: crate::transport::ConnectionId::default(),
         transport: built.transport,
@@ -476,11 +522,7 @@ fn send_registrant_request(
         server_name: None,
         verify_server: None,
     };
-    if let Err(error) = registrant.open_transaction(&built.message, &message) {
-        warn!(aor = %aor, %error, "registrant: REGISTER not sent");
-        registrant.handle_failure(aor, 0, None);
-        return;
-    }
+    registrant.open_transaction(&built.message, &message)?;
     send_outbound_from(
         data,
         built.transport,
@@ -489,6 +531,85 @@ fn send_registrant_request(
         built.source_local_addr,
         state,
     );
+    Ok(())
+}
+
+/// The answer to a REGISTER no live entry owns: the de-REGISTER of a removed
+/// entry. A challenge to it is answered once, with `Expires: 0` (RFC 3261
+/// §22, §10.2.2); any other final answer ends it. The answer to a removed IMS
+/// entry's protected de-REGISTER releases its SA sets (TS 24.229 5.1.1.6.1).
+fn handle_removed_entry_answer(
+    registrant: &Arc<crate::registrant::RegistrantManager>,
+    message: &SipMessage,
+    status_code: u16,
+    call_id: &str,
+    state: &DispatcherState,
+) {
+    use crate::registrant::RemovedAnswer;
+
+    let header_name = if status_code == 407 {
+        "Proxy-Authenticate"
+    } else {
+        "WWW-Authenticate"
+    };
+    let challenge = matches!(status_code, 401 | 407)
+        .then(|| message.headers.get(header_name))
+        .flatten()
+        .and_then(|raw| crate::auth::parse_challenge(raw));
+    let defaults = state_defaults(registrant, state);
+    let contacts: Vec<String> = message
+        .headers
+        .get_all("Contact")
+        .map(|lines| lines.iter().map(|line| line.to_string()).collect())
+        .unwrap_or_default();
+    let answer = registrant.answer_removed_registration(
+        call_id,
+        crate::registrant::cseq_number(message),
+        status_code,
+        challenge
+            .as_ref()
+            .map(|challenge| (challenge, status_code == 407)),
+        &contacts,
+        message
+            .headers
+            .get("Expires")
+            .and_then(|value| value.trim().parse().ok()),
+        defaults,
+    );
+    match answer {
+        RemovedAnswer::Retry(built) => {
+            if let Err(error) = try_send_registrant_request(registrant, &built, state) {
+                registrant
+                    .removed_deregistration_ended(&built.branch, &format!("not sent: {error}"));
+            }
+        }
+        // The credentials come from the source, asked off this thread; the
+        // authenticated de-REGISTER goes out on the loop's next tick.
+        RemovedAnswer::Lookup(request) => {
+            let request = *request;
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(Arc::clone(registrant).complete_credential_lookup(request));
+                }
+                Err(_) => {
+                    registrant.answer_after_lookup(
+                        &request,
+                        Err("no runtime to ask the source on".to_string()),
+                        defaults,
+                    );
+                }
+            }
+        }
+        RemovedAnswer::Finished | RemovedAnswer::Stale | RemovedAnswer::Continued => {}
+        RemovedAnswer::NotTracked => {
+            // Any final answer ends the protected de-REGISTER of a removed UE.
+            if status_code >= 200 && registrant.finish_teardown(call_id) {
+                debug!(call_id = %call_id, "removed registrant's de-REGISTER answered, SA sets deleted");
+            } else {
+                debug!(call_id = %call_id, "registrant response: no matching entry");
+            }
+        }
+    }
 }
 
 /// The dispatcher's transaction layer as the registrant sends under it: a
@@ -499,6 +620,9 @@ fn send_registrant_request(
 pub(crate) struct RegisterTransactionLayer {
     transactions: Arc<TransactionManager>,
     timer_wheel: Arc<DashMap<String, Box<TimerEntry>>>,
+    /// Asked once more after a transaction is opened, to close the window in
+    /// which a stand-down ran between the check and the timers being armed.
+    registrant: std::sync::Weak<crate::registrant::RegistrantManager>,
 }
 
 impl RegisterTransactionLayer {
@@ -506,6 +630,11 @@ impl RegisterTransactionLayer {
         Self {
             transactions: Arc::clone(&state.transaction_manager),
             timer_wheel: Arc::clone(&state.timer_wheel),
+            registrant: state
+                .registrant_manager
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
         }
     }
 }
@@ -516,8 +645,91 @@ impl crate::registrant::RegisterTransactions for RegisterTransactionLayer {
         request: &SipMessage,
         message: &crate::transport::OutboundMessage,
     ) -> Result<(), String> {
-        open_client_transaction(&self.transactions, &self.timer_wheel, request, message).map(|_| ())
+        let key = open_client_transaction(&self.transactions, &self.timer_wheel, request, message)?;
+        // Stood down between the caller's check and the timers being armed:
+        // the abandon found none to stop, so end it here.
+        let refused = self.registrant.upgrade().is_some_and(|registrant| {
+            request
+                .headers
+                .get("Call-ID")
+                .is_some_and(|call_id| registrant.send_refused(call_id))
+        });
+        if refused {
+            terminate_register_transaction(&self.transactions, &self.timer_wheel, &key);
+            return Err("the registration stood down (hold_secs): not sent".to_string());
+        }
+        Ok(())
     }
+
+    fn transaction_lifetime(&self) -> std::time::Duration {
+        let timers = self.transactions.timers();
+        timers.timer_f() + timers.t4
+    }
+
+    fn abandon(&self, branch: &str) {
+        // The key also holds the sent-by, which the registrant does not keep;
+        // Timer F is armed for as long as the transaction is open, so the
+        // wheel names every key of the branch.
+        let keys: Vec<TransactionKey> = self
+            .timer_wheel
+            .iter()
+            .filter(|entry| entry.key.branch == branch)
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in keys {
+            terminate_register_transaction(&self.transactions, &self.timer_wheel, &key);
+        }
+    }
+}
+
+/// End the client transaction `key` of a registrant REGISTER and stop its
+/// timers. The transaction goes first: a timer inserted meanwhile by an action
+/// produced before this ran finds no transaction to act on, and the insert
+/// checks for that (see [`registrant_send_refused`]).
+pub(super) fn terminate_register_transaction(
+    transactions: &TransactionManager,
+    timer_wheel: &DashMap<String, Box<TimerEntry>>,
+    key: &TransactionKey,
+) {
+    transactions.remove(key);
+    for name in [TimerName::E, TimerName::F, TimerName::K] {
+        timer_wheel.remove(&format!("{key}:{name:?}"));
+    }
+}
+
+/// Whether the registrant refuses to send what its client transaction `key`
+/// wants on the wire (Timer E's retransmission): its manager is asked, with
+/// the Call-ID of the REGISTER, and a refusal ends the transaction. The same
+/// rule as the first send ([`crate::registrant::RegistrantManager::send_refused`]);
+/// an action produced before the entry went is refused here when it is executed.
+/// A request already queued at a transport may still leave: the controller's
+/// margin below the lease covers that window.
+pub(super) fn registrant_send_refused(
+    key: &TransactionKey,
+    call_id: Option<&str>,
+    state: &DispatcherState,
+) -> bool {
+    let Some(registrant) = state.registrant_manager.as_ref() else {
+        return false;
+    };
+    if !call_id.is_some_and(|call_id| registrant.send_refused(call_id)) {
+        return false;
+    }
+    debug!(branch = %key.branch, "registrant REGISTER no longer owned: transaction ended, nothing sent");
+    terminate_register_transaction(&state.transaction_manager, &state.timer_wheel, key);
+    true
+}
+
+/// The Call-ID of a REGISTER's wire form.
+pub(super) fn call_id_of_frame(frame: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(frame).ok()?;
+    text.split("\r\n")
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim().eq_ignore_ascii_case("call-id") || name.trim().eq_ignore_ascii_case("i"))
+                .then(|| value.trim().to_string())
+        })
 }
 
 /// Timer F of a registrant REGISTER fired (RFC 3261 17.1.2.2): the entry
@@ -530,6 +742,10 @@ pub(super) fn registrant_transaction_timed_out(key: &TransactionKey, state: &Dis
     };
     let branch = key.branch.clone();
     super::tasks::post_expiry(state, move |state| {
+        // A removed entry's de-REGISTER got no answer: give up on it.
+        if registrant.removed_deregistration_ended(&branch, "unanswered") {
+            return;
+        }
         if registrant.transaction_timed_out(&branch).is_some() {
             // The temporary SA set the failure abandoned.
             if let Some(ipsec) = state.ipsec_manager.as_ref() {
@@ -596,3 +812,19 @@ mod transaction_tests;
 #[cfg(test)]
 #[path = "registrant_over_mtu_tests.rs"]
 mod over_mtu_tests;
+
+/// The addressing a REGISTER the dispatcher builds (a challenge answer, a
+/// removed entry's de-REGISTER) leaves with: the one the registration loop
+/// built the first REGISTER with, so the Contact is the same. The dispatcher's
+/// own view (`state.local_addr` is already resolved to an address, and its
+/// advertised map only inherits the global value for transports that listen)
+/// is the fallback before the loop has started.
+fn state_defaults<'a>(
+    registrant: &'a crate::registrant::RegistrantManager,
+    state: &'a DispatcherState,
+) -> crate::registrant::EgressDefaults<'a> {
+    registrant.egress_defaults().unwrap_or_else(|| {
+        crate::registrant::EgressDefaults::new(state.local_addr, &state.listen_addrs)
+            .with_advertised(&state.advertised_addrs, None)
+    })
+}

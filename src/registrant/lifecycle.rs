@@ -9,7 +9,11 @@
 //! security association) for a UE whose next process registers it afresh.
 //!
 //! What it does instead is de-register (TS 24.229 5.1.1.6, RFC 3261 §10.2.2):
-//! every registered entry sends `Expires: 0` on its registration's Call-ID,
+//! every registered entry sends `Expires: 0` on its registration's Call-ID
+//! (a digest entry first fetches, RFC 3261 §10.2.3, and sends it only when the
+//! registrar still lists this node's Contact: see [`super::removed`]; a fetch
+//! that is unanswered or fails by the shutdown bound sends nothing, and the
+//! binding expires on its own),
 //! over its SA set and from its own address, and an entry whose REGISTER is
 //! in flight sends it once that is answered (§10.2: one REGISTER at a time),
 //! never acting on the binding meanwhile. A challenged de-REGISTER answers its
@@ -48,6 +52,14 @@ pub trait RegisterTransactions: Send + Sync {
     /// `message`, before `message` is sent. Its retransmissions go where
     /// `message` goes, from the same local address.
     fn open(&self, request: &SipMessage, message: &OutboundMessage) -> Result<(), String>;
+
+    /// Drop the transaction of the REGISTER with Via branch `branch` and stop
+    /// its timers, so nothing is retransmitted and no answer is waited for.
+    fn abandon(&self, branch: &str);
+
+    /// The longest a REGISTER's client transaction can live in this layer
+    /// (Timer F as configured, and the wait after a final answer).
+    fn transaction_lifetime(&self) -> Duration;
 }
 
 /// Where an entry is in the shutdown de-registration.
@@ -78,13 +90,16 @@ impl RegistrantManager {
     }
 
     /// Whether a REGISTER of `aor` with `expires` must not be built: one that
-    /// would register (`expires > 0`) once shutdown has begun.
+    /// would register (`expires > 0`) once shutdown has begun, or for an entry
+    /// whose `hold_secs` has run out with its source unreadable (see
+    /// [`super::hold`]), which this stands down.
     pub(super) fn refuses_registration(&self, aor: &str, expires: u32) -> bool {
         let refused = expires > 0 && self.is_shutting_down();
         if refused {
             debug!(aor = %aor, "registrant shutting down: REGISTER not started");
+            return true;
         }
-        refused
+        self.refuses_held_down(aor, expires)
     }
 
     /// Whether the registration of `aor` whose dialog is `call_id` may still
@@ -92,28 +107,65 @@ impl RegistrantManager {
     /// removed and added again), and either shutdown has not begun or this is
     /// its de-registration.
     pub fn registration_live(&self, aor: &str, call_id: &str) -> bool {
-        self.entries.get(aor).is_some_and(|entry| {
+        let live = self.entries.get(aor).is_some_and(|entry| {
             entry.call_id == call_id
                 && (!self.is_shutting_down() || entry.deregistration == Deregistration::InFlight)
-        })
+        });
+        // And no stand-down has retired it (see [`super::hold`]).
+        live && !self.send_refused(call_id)
     }
 
     /// Build the `Expires: 0` REGISTER that clears one entry's binding.
     ///
-    /// `None` when the entry is unknown, was never registered (nothing to
-    /// clear), or the loop has not started yet, so there is no egress to build
-    /// a Via and Contact from.
+    /// A binding is held upstream when the entry is `Registered`, or when the
+    /// registrar's grant has not run out yet although the state has moved on:
+    /// a refresh, a forced one or one after a source update, resets the state
+    /// to unregistered and then to registering or challenging while the
+    /// binding it replaces stays.
+    ///
+    /// `None` when the entry is unknown, holds no binding (never registered,
+    /// or its grant ran out or was refused), or the loop has not started yet,
+    /// so there is no egress to build a Via and Contact from.
+    ///
+    /// The Call-ID is the entry's, with the next CSeq (RFC 3261 §10.2.2), so
+    /// it also outranks a REGISTER still in flight: the registrar refuses the
+    /// older one if it arrives after this.
+    ///
+    /// For a digest entry (see [`super::RegistrantEntry::fetches_before_deregistering`])
+    /// this is the fetch of RFC 3261 §10.2.3 that goes first, not the
+    /// `Expires: 0`: a registrar that keeps one binding per AoR dropped this
+    /// node's binding when another node registered, and an `Expires: 0` then
+    /// clears the other node's. The de-REGISTER follows only when the fetch's 2xx
+    /// lists this node's Contact (see [`super::removed`]).
     pub(super) fn build_deregistration(&self, aor: &str) -> Option<super::BuiltRegister> {
         let egress = self.egress.get()?;
         let entry = self.entries.get(aor)?;
         // A shutdown de-registration already covers (or covered) it.
-        if entry.state != RegistrantState::Registered
-            || entry.deregistration != Deregistration::NotStarted
-        {
+        if !entry.holds_binding() || entry.deregistration != Deregistration::NotStarted {
             return None;
         }
         drop(entry);
-        self.build_register(aor, egress.defaults(), 0)
+        self.build_clearing_register(aor, egress.defaults())
+    }
+
+    /// The first request that clears `aor`'s binding: the fetch for a digest
+    /// entry, the `Expires: 0` REGISTER for an IMS one.
+    fn build_clearing_register(
+        &self,
+        aor: &str,
+        defaults: super::EgressDefaults<'_>,
+    ) -> Option<super::BuiltRegister> {
+        // Past its hold, what the registrar lists for the AoR is not known to be
+        // this node's: no fetch and no `Expires: 0` (see [`super::hold`]).
+        if self.stand_down(aor) {
+            return None;
+        }
+        let mut entry = self.entries.get_mut(aor)?;
+        if entry.fetches_before_deregistering() {
+            return self.build_unprotected_register_as(&mut entry, defaults, 0, None, true);
+        }
+        drop(entry);
+        self.build_register(aor, defaults, 0)
     }
 
     /// The `Expires` a REGISTER answering a challenge to `aor` carries: 0 for
@@ -158,6 +210,9 @@ impl RegistrantManager {
         defaults: super::EgressDefaults<'_>,
     ) -> Vec<super::BuiltRegister> {
         self.begin_shutdown();
+        // Sweeps stop with shutdown, so an entry past its hold is dropped here
+        // and not de-registered.
+        self.stand_down_expired();
         // Collected first: building takes each entry's write lock.
         let aors: Vec<(String, RegistrantState)> = self
             .entries
@@ -200,12 +255,16 @@ impl RegistrantManager {
         aor: &str,
         defaults: super::EgressDefaults<'_>,
     ) -> Option<super::BuiltRegister> {
-        let built = self.build_register(aor, defaults, 0);
+        let built = self.build_clearing_register(aor, defaults);
         match built.as_ref() {
             Some(built) => {
                 if let Some(mut entry) = self.entries.get_mut(aor) {
                     entry.deregistration = Deregistration::InFlight;
                     entry.in_flight_branch = Some(built.branch.clone());
+                }
+                // The fetch's answer decides whether the de-REGISTER goes.
+                if let Some(entry) = self.entries.get(aor) {
+                    self.track_shutdown_deregistration(&entry, built);
                 }
             }
             None => self.set_deregistration(aor, Deregistration::Done),
@@ -223,6 +282,14 @@ impl RegistrantManager {
     /// nothing is registered from here on, and its SA sets are deleted (TS
     /// 24.229 5.1.1.6.1, TS 33.203 7.4.1a).
     pub fn finish_deregistration(&self, aor: &str, status_code: u16) {
+        self.finish_shutdown_deregistration(aor, Some(status_code));
+    }
+
+    /// [`finish_deregistration`](Self::finish_deregistration), or with `None`
+    /// one that ended without a de-REGISTER: the fetch before it showed the
+    /// registrar no longer holds this node's binding (another node's replaced
+    /// it), which is then not this node's to clear.
+    pub(super) fn finish_shutdown_deregistration(&self, aor: &str, status_code: Option<u16>) {
         let Some(mut entry) = self.entries.get_mut(aor) else {
             return;
         };
@@ -232,6 +299,8 @@ impl RegistrantManager {
         entry.deregistration = Deregistration::Done;
         entry.state = RegistrantState::Unregistered;
         entry.expires_at = None;
+        entry.binding_until = None;
+        entry.register_unanswered = false;
         entry.in_flight_branch = None;
         let address = entry.local_addr;
         let deletions: Vec<super::SaDeletion> = entry
@@ -245,12 +314,22 @@ impl RegistrantManager {
                     .collect()
             })
             .unwrap_or_default();
+        let call_id = entry.call_id.clone();
         drop(entry);
+        // Whatever fetch or de-REGISTER was still tracked is over.
+        self.draining_deregistrations.remove(&call_id);
+        // Cleared, or given up on: either way a restart has nothing to clear.
+        self.forget_binding_record(aor, &call_id);
         self.queue_sa_deletions(deletions);
-        if status_code == 200 {
-            info!(aor = %aor, "de-registered for shutdown");
-        } else {
-            warn!(aor = %aor, status_code, "shutdown de-registration ended without a 200");
+        match status_code {
+            Some(200) => info!(aor = %aor, "de-registered for shutdown"),
+            Some(status_code) => {
+                warn!(aor = %aor, status_code, "shutdown de-registration ended without a 200");
+            }
+            None => info!(
+                aor = %aor,
+                "shutdown: the registrar does not list this node's Contact, no de-REGISTER sent"
+            ),
         }
         self.emit_event(super::RegistrantEvent::Deregistered {
             aor: aor.to_string(),
@@ -282,9 +361,30 @@ impl RegistrantManager {
         request: &SipMessage,
         message: &OutboundMessage,
     ) -> Result<(), String> {
+        // Every send site ends here, so a stood-down Call-ID is refused at the
+        // last moment: the hold can run out while a request is built, an SA is
+        // installed or a connection opens (see [`super::hold`]). A request
+        // already handed to a transport queue may still leave; the
+        // controller's margin below the lease covers that window.
+        if request
+            .headers
+            .get("Call-ID")
+            .is_some_and(|call_id| self.send_refused(call_id))
+        {
+            return Err("the registration stood down (hold_secs): not sent".to_string());
+        }
         match self.transactions.get() {
             Some(transactions) => transactions.open(request, message),
             None => no_transaction_layer(),
+        }
+    }
+
+    /// Give up the client transaction of the REGISTER with Via branch `branch`:
+    /// its timers stop, so it is not retransmitted. A no-op before the layer
+    /// is attached.
+    pub(super) fn abandon_transaction(&self, branch: &str) {
+        if let Some(transactions) = self.transactions.get() {
+            transactions.abandon(branch);
         }
     }
 

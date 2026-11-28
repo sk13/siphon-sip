@@ -495,6 +495,7 @@ registrar:
   #   # and writes what it accepted meanwhile through). true holds /admin/ready
   #   # at 503 until it has answered. siphon_registrar_backend_up shows which.
   #   presence_key_prefix: "siphon:presence:"
+  #   registrant_key_prefix: "siphon:registrant:"   # the registrant's granted bindings (no credential)
   #   # presence subscriptions (presence.subscribe_dialog) are written through
   #   # to this Redis under their own prefix and restored at boot, so a
   #   # restarted reg event notifier keeps NOTIFYing its watchers in their
@@ -670,14 +671,57 @@ registrar:
 #     query: "SELECT aor, registrar, username, password, realm,
 #              expires AS interval, contact, transport, enabled
 #              FROM registrants WHERE node = $1"
+#     # Optional column `hold_secs` (integer, absent = none, negative = the row
+#     # is rejected): seconds after the last successful read during which this
+#     # node may keep refreshing the trunk while the source is unreadable.  Past
+#     # it the trunk stops registering and nothing is sent.  Serve the time left
+#     # on the trunk's lease, not the full lease length.  The http source reads
+#     # the same field.  See docs/reference/registrant-api.md.
 #     refresh_secs: 30
 #     timeout_ms: 2000
+#     # Optional: the one trunk whose AoR is $1, same columns as `query`, even
+#     # when it is not listed for this node or is disabled.  Answers the
+#     # challenge to the de-REGISTER that clears a binding a killed process left
+#     # behind (needs `registrar.backend: redis`); nothing persists a credential.
+#     lookup_query: "SELECT aor, registrar, username, password, realm,
+#                     contact, transport, enabled FROM registrants WHERE aor = $1"
 #   # ...or an endpoint the controller serves:
 #   http:
 #     url: "http://127.0.0.1:8080/registrants"
 #     refresh_secs: 30
 #     timeout_ms: 2000
 #     auth_header: "Bearer ${PROVISIONING_TOKEN}"
+#     # Optional, same purpose as `lookup_query`: GET with {aor} replaced by the
+#     # percent-encoded AoR, same Authorization, one trunk row as JSON (404 =
+#     # unknown, enabled: false still answered).  See the reference doc.
+#     lookup_url: "http://127.0.0.1:8080/registrants/lookup?aor={aor}"
+#
+# With `registrar.backend: redis` each granted binding is also kept in Redis (own
+# key prefix, `registrar.redis.registrant_key_prefix`, default
+# "siphon:registrant:"; no credential is stored) so a node that was killed
+# without shutting down de-registers at restart what it left on the registrar,
+# instead of leaving a second contact there until it expires. It fetches the
+# registrar's bindings first (a REGISTER with no Contact, RFC 3261 §10.2.3) and
+# de-registers only when its own Contact is listed, so a registrar that keeps one
+# binding per AoR is never cleared of another node's binding. Known limit: another
+# node registering between the fetch and the de-REGISTER, on such a registrar.
+#
+# The same fetch goes before EVERY digest de-REGISTER: graceful shutdown, a trunk
+# the source drops or moves (another registrar, destination or transport), and
+# registration.remove(). `Expires: 0` is sent only when the fetch lists this
+# node's own Contact; a refusal, a timeout or another node's Contact alone sends
+# nothing and the binding expires by itself. At shutdown the fetch and the
+# de-REGISTER share the 20 s answer bound, so an unanswered fetch ends shutdown
+# without clearing anything. IMS AKA / IPsec entries are not fetched.
+#
+# EVERY NODE NEEDS A UNIQUE `server.instance_id` (or a unique HOSTNAME) for that
+# clean-up. The Contact siphon generates for a trunk carries `;rnode=<hash of the
+# instance id and the AoR>`, which is how a node knows a stored binding is its own
+# and not another node's behind the same address; two nodes with one id share the
+# token and the Redis keys and would clear each other's bindings. With neither set
+# the built-in id "siphon" is the same everywhere: no token is generated and only
+# bindings on a concrete listener socket are cleared. (Changing the id changes the
+# Contact, and so the binding.)
 #
 # Script-managed entries (still supported, and unaffected by the above):
 # Use the `registration` Python API to add/remove entries from scripts.
@@ -1470,6 +1514,16 @@ auth:
 #                       engine derives from the offered SDP: offer | require |
 #                       demux | accept | reject | remove. Empty (default) mirrors
 #                       the offer. rtpengine + siphon-rtp only.
+#   webrtc              auto: this half applies as written, except toward a
+#                       WebRTC party, where it takes UDP/TLS/RTP/SAVPF, ice:
+#                       force, DTLS and rtcp_mux: [require] in place of what it
+#                       sets for those. The offer half is decided per forked
+#                       contact by the transport its binding registered over
+#                       (ws/wss) on a control-plane dial to an {aor}, so one ring
+#                       reaches a browser and a desk phone; the answer half by
+#                       the caller's offer (UDP/TLS/RTP/SAVPF with a=ice-ufrag
+#                       and a=fingerprint). Only "auto" is accepted. rtpengine +
+#                       siphon-rtp only; rtpproxy fails the config load.
 #
 # siphon-rtp-only keys (siphon REFUSES TO START if a profile sets one of these on
 # the rtpengine or rtpproxy backend — an ignored ws_uri answers the call and
@@ -1726,6 +1780,10 @@ auth:
 # Server identity headers
 # ---------------------------------------------------------------------------
 # server:
+#   instance_id: "edge-1"            # unique per node (default: $HOSTNAME, then "siphon").
+#                                    # Names the node in the registrar's records, the
+#                                    # media-control claim and the registrant's Contact
+#                                    # token: two nodes must never share one.
 #   server_header: "SIPhon/0.1.0"    # default: "SIPhon/<cargo version>"
 #   user_agent_header: "SIPhon/0.1.0" # default: "SIPhon/<cargo version>"
 #   drain_secs: 30                    # Graceful shutdown drain (seconds).
@@ -2254,6 +2312,16 @@ auth:
 #                                         # dropped at the tick and reconnected
 #                                         # by the next record.
 #     channel_size: 10000
+#     # Network Function ID (TS 103 221-2 clause 5.3.7, attribute 6) on every
+#     # X2 PDU. Defaults to x1.ne_identifier; with neither set there is no
+#     # attribute. It MUST equal the media engine's x3_network_function_id, so
+#     # the mediation function files a call's signalling and content under one
+#     # network element. 1 to 255 octets of UTF-8, no control characters
+#     # (the bound is siphon's own; clause 5.3.7 leaves the format open).
+#     network_function_id: "siphon-ne-1"
+#     # Sequence numbers (clause 5.3.9) are counted per (XID, CID) context from
+#     # 0 and continue across reconnects. Keepalives (payload format 0) count
+#     # on their own, per connection.
 #     # TLS is refused rather than downgraded: if any of this is wrong the
 #     # delivery task stops and says so, because quietly sending a warrant's
 #     # contents in the clear is the worst available outcome.

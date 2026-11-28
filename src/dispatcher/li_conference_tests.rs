@@ -158,6 +158,134 @@ async fn a_bye_detaches_a_seats_delivery_on_the_seat() {
         .expect("the seat is freed");
 }
 
+/// The BYE of a seated, intercepted caller, on the dialog `call_id`.
+fn seated_bye(call_id: &str) -> String {
+    on_call(CALLER_ACK, call_id)
+        .replace("ACK sip:", "BYE sip:")
+        .replace("CSeq: 1 ACK", "CSeq: 2 BYE")
+        .replace("z9hG4bK-caller-ack", "z9hG4bK-caller-bye")
+}
+
+/// The session's end and the script's `rtpengine.conference_leave` race for
+/// the seat. When siphon's own leave is out first the engine ends the seat's
+/// delivery with it and answers the seat detach `unknown call`: the delivery
+/// ended as siphon asked, so that is no warning, and the stop is still
+/// audited and no fault reaches the ADMF.
+#[tokio::test]
+async fn a_seat_detach_that_finds_siphons_own_leave_done_is_not_a_warning() {
+    const CALL: &str = "factory-seat-leave-race@192.0.2.10";
+    const ROOM: &str = "room-factory-seat-leave-race";
+    let (log, _guard) = capture_log();
+    let (state, engine, li, _iri, mut audit) =
+        intercepting_on_the_engine(NativeTestEngine::start_with_x3().await).await;
+    let events = engine_events(&state);
+    arrives(&state, CALLER, &on_call(CALLER_INVITE, CALL));
+    script_joins(&state, CALL, ROOM).await;
+    arrives(&state, CALLER, &on_call(CALLER_ACK, CALL));
+    assert_eq!(attach_outcomes(&mut audit).await, (1, 0));
+
+    // The session ends and takes the seat's delivery; its detach is not sent
+    // yet. The script's leave goes out before it, and the engine, having
+    // ended the seat with the leave, answers the detach `unknown call`.
+    engine.refuse_next("detach_x3");
+    arrives(&state, CALLER, &seated_bye(CALL));
+    backend_of(&state)
+        .delete(CALL, "caller-tag")
+        .await
+        .expect("the seat is freed");
+    engine_reports(&events, ended(ROOM, "caller-tag", "CallEnded")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert_eq!(engine.commands("conference_leave").len(), 1);
+    assert_eq!(
+        engine.commands("detach_x3").len(),
+        1,
+        "the detach was asked for and answered unknown call"
+    );
+    assert!(
+        super::li_session_tests::own_warnings(&log).is_empty(),
+        "{}",
+        log.rendered()
+    );
+    assert_eq!(faults_reported(&log), 0, "{}", log.rendered());
+    assert_eq!(li.x3_attachment_count(), 0);
+    let mut stops = 0;
+    while let Ok(entry) = audit.try_recv() {
+        if entry.operation == crate::li::AuditOperation::MediaCaptureStopped {
+            stops += 1;
+        }
+    }
+    assert_eq!(stops, 1, "the stop is still audited");
+}
+
+/// A leave the engine refuses takes nothing out: the seat still delivers, so
+/// the session's end must still detach it, and cleanly.
+#[tokio::test]
+async fn a_refused_leave_does_not_spare_the_seat_its_detach() {
+    const CALL: &str = "factory-seat-leave-refused@192.0.2.10";
+    const ROOM: &str = "room-factory-seat-leave-refused";
+    let (log, _guard) = capture_log();
+    let (state, engine, _li, _iri, mut audit) =
+        intercepting_on_the_engine(NativeTestEngine::start_with_x3().await).await;
+    arrives(&state, CALLER, &on_call(CALLER_INVITE, CALL));
+    script_joins(&state, CALL, ROOM).await;
+    arrives(&state, CALLER, &on_call(CALLER_ACK, CALL));
+    assert_eq!(attach_outcomes(&mut audit).await, (1, 0));
+
+    engine.refuse_next("conference_leave");
+    arrives(&state, CALLER, &seated_bye(CALL));
+    assert!(backend_of(&state).delete(CALL, "caller-tag").await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert_eq!(
+        engine.commands("detach_x3").len(),
+        1,
+        "the seat is still delivering: it is detached"
+    );
+    assert!(
+        super::li_session_tests::own_warnings(&log).is_empty(),
+        "{}",
+        log.rendered()
+    );
+    backend_of(&state)
+        .delete(CALL, "caller-tag")
+        .await
+        .expect("the seat is freed");
+}
+
+/// A seat the engine dropped on its own, not by siphon's leave, and whose
+/// detach is answered `unknown call`, is still a warning: siphon asked for
+/// nothing that ends the seat there.
+#[tokio::test]
+async fn a_seat_detach_the_engine_answers_unknown_call_on_its_own_is_a_warning() {
+    const CALL: &str = "factory-seat-dropped@192.0.2.10";
+    const ROOM: &str = "room-factory-seat-dropped";
+    let (log, _guard) = capture_log();
+    let (state, engine, _li, _iri, mut audit) =
+        intercepting_on_the_engine(NativeTestEngine::start_with_x3().await).await;
+    arrives(&state, CALLER, &on_call(CALLER_INVITE, CALL));
+    script_joins(&state, CALL, ROOM).await;
+    arrives(&state, CALLER, &on_call(CALLER_ACK, CALL));
+    assert_eq!(attach_outcomes(&mut audit).await, (1, 0));
+
+    engine.refuse_next("detach_x3");
+    arrives(&state, CALLER, &seated_bye(CALL));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let warnings = super::li_session_tests::own_warnings(&log);
+    assert!(
+        warnings.iter().any(|line| {
+            line.contains("could not detach X3 content delivery from a conference seat")
+        }),
+        "{}",
+        log.rendered()
+    );
+    backend_of(&state)
+        .delete(CALL, "caller-tag")
+        .await
+        .expect("the seat is freed");
+}
+
 /// A detach that the engine reports as having dropped content, or that a
 /// transport failure beat, is content the agency did not get. The delivery is
 /// kept on record from the detach to that report, so the fault is raised, and
@@ -471,13 +599,24 @@ async fn a_seated_call_keeps_its_one_interception_across_seat_leave_and_reseat()
     );
     assert_eq!(li.x3_attachments_for(CALL).len(), 1);
 
-    // The far party's signalling still belongs to the session.
+    // The session goes on. What the far party sends on its own leg is not to
+    // or from the target (the caller), so it is not recorded; the target's own
+    // signalling still is.
     drain_iri(&mut iri);
     arrives(
         &state,
         CALLEE,
         &callee_request("INFO", 2, "z9hG4bK-far-info").replace(CALLEE_CALL_ID, FAR),
     );
+    assert!(
+        drain_iri(&mut iri).is_empty(),
+        "the far leg is not the target's"
+    );
+    let info = on_call(CALLER_ACK, CALL)
+        .replace("ACK sip:", "INFO sip:")
+        .replace("CSeq: 1 ACK", "CSeq: 3 INFO")
+        .replace("z9hG4bK-caller-ack", "z9hG4bK-caller-info");
+    arrives(&state, CALLER, &info);
     let late = drain_iri(&mut iri);
     assert_eq!(late.len(), 1, "X2 goes on");
     assert_eq!(late[0].correlation_id, correlation, "under the one CID");
@@ -871,8 +1010,10 @@ async fn every_engine_call_a_control_verb_mints_is_attached() {
 
 /// A warrant activated after the call's media was moved onto an engine call
 /// siphon minted, on a node that had nothing provisioned until then and so
-/// remembers nothing of the call: what the media path holds says where the
-/// media is, and the next ACK attaches there, not under the Call-ID.
+/// remembers no decision of the call: the dialog index finds it and what the
+/// media path holds says where the media is. The attach is made at the
+/// activation, on that engine call and not under the Call-ID, and the next
+/// ACK asks for nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mid_call_warrant_attaches_on_the_engine_call_the_media_moved_to() {
     const CALL: &str = "mid-call-on-minted@192.0.2.10";
@@ -909,6 +1050,7 @@ async fn a_mid_call_warrant_attaches_on_the_engine_call_the_media_moved_to() {
         ..super::li_session_tests::leg_session(CALL)
     });
     sessions.record_parties(CALL, &minted, &[(CALL, Some("caller-tag"))]);
+    sessions.set_to_tag(CALL, "target-tag".to_string());
     assert_eq!(
         attach_outcomes(&mut audit).await,
         (0, 0),
@@ -918,14 +1060,24 @@ async fn a_mid_call_warrant_attaches_on_the_engine_call_the_media_moved_to() {
     li.tasks()
         .activate(warrant)
         .expect("the warrant arrives mid-call");
-    arrives(&state, CALLER, &on_call(CALLER_ACK, CALL));
-    assert_eq!(attach_outcomes(&mut audit).await, (1, 0));
+    assert_eq!(
+        attach_outcomes(&mut audit).await,
+        (1, 0),
+        "attached at the activation, with no message from either party"
+    );
     let attached = engine.commands("attach_x3");
     assert_eq!(attached.len(), 1);
     assert_eq!(attached[0].call_id, minted, "on the live allocation");
     assert!(!attached[0].refused);
     assert_eq!(attached[0].detail.as_deref(), Some("caller"));
     assert_eq!(li.x3_attachments_for(&minted).len(), 1);
+    arrives(&state, CALLER, &on_call(CALLER_ACK, CALL));
+    assert_eq!(attach_outcomes(&mut audit).await, (0, 0));
+    assert_eq!(
+        engine.commands("attach_x3").len(),
+        1,
+        "the ACK asks for nothing"
+    );
     backend
         .delete(&minted, "caller-tag")
         .await
@@ -1944,7 +2096,7 @@ fn directions(events: &[IriEvent]) -> Vec<(String, Option<u16>, PayloadDirection
 /// transfer's third leg send is to the target.
 #[tokio::test]
 async fn x2_direction_follows_who_sent_each_message_on_every_leg() {
-    use PayloadDirection::{SentFromTarget, SentToTarget};
+    use PayloadDirection::SentFromTarget;
     let (state, _engine, _li, mut iri, _audit) =
         intercepting_on_the_engine(NativeTestEngine::start().await).await;
     let internal_id = caller_calls(&state);
@@ -1994,14 +2146,12 @@ async fn x2_direction_follows_who_sent_each_message_on_every_leg() {
 
     assert_eq!(
         directions(&drain_iri(&mut iri)),
+        // Only the target's own leg: what the called party and the transfer
+        // target send on theirs is not to or from the target (the caller).
         vec![
             ("INVITE".to_string(), None, SentFromTarget),
-            ("INVITE".to_string(), Some(200), SentToTarget),
             ("ACK".to_string(), None, SentFromTarget),
             ("REFER".to_string(), None, SentFromTarget),
-            ("INVITE".to_string(), Some(180), SentToTarget),
-            ("INVITE".to_string(), Some(200), SentToTarget),
-            ("BYE".to_string(), None, SentToTarget),
             ("BYE".to_string(), Some(200), SentFromTarget),
             ("INVITE".to_string(), None, SentFromTarget),
         ]
@@ -2109,23 +2259,26 @@ async fn a_transfers_third_leg_is_never_from_a_called_target() {
     );
 
     let seen = directions(&drain_iri(&mut iri));
+    // The warrant names the called party. This fixture's script has no B2BUA
+    // handler, so the caller's INVITE is one a proxy relays to the target and
+    // is recorded (a B2BUA's is withheld, `li_outbound_tests`); the caller's
+    // ACK after it is on a leg that is not the target's, and is not.
     assert_eq!(
-        seen[..3],
+        seen[..2],
         [
             ("INVITE".to_string(), None, SentToTarget),
             ("INVITE".to_string(), Some(200), SentFromTarget),
-            ("ACK".to_string(), None, SentToTarget),
         ],
-        "the caller's and the called party's own"
+        "the caller's opening INVITE and the called party's own"
     );
-    for third in &seen[3..5] {
+    for third in &seen[2..4] {
         assert!(
             matches!(third.2, SentToTarget | Unknown),
             "the third party's {third:?} is not the target's"
         );
     }
     assert_eq!(
-        seen[5],
+        seen[4],
         ("INFO".to_string(), None, SentFromTarget),
         "and the called party is still told from it"
     );

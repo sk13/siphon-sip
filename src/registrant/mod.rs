@@ -17,19 +17,26 @@
 pub mod address;
 pub mod aka;
 mod contact;
+#[cfg(test)]
+pub(crate) use contact::contact_token_for_tests;
+use contact::default_contact_uri;
 mod egress;
 #[cfg(test)]
 pub(crate) use egress::{established_ue, rotate_sa_set, rotate_sa_set_against};
 pub mod entry_config;
+mod hold;
 pub mod ipsec_offer;
 mod lifecycle;
 pub mod messages;
 pub mod pacing;
+pub mod persist;
 pub mod protected;
 mod protected_tcp;
 mod refresh;
 pub mod register_extras;
+mod removed;
 pub mod source;
+pub mod startup;
 mod status;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -47,6 +54,7 @@ pub use refresh::{
     await_deregistrations, deregister_all, registration_loop, retire_ue_security_associations,
     RegistrationLoopContext, SHUTDOWN_ANSWER_WAIT,
 };
+pub use removed::{cseq_number, CredentialRequest, RemovedAnswer};
 pub use status::RegistrantStatus;
 
 use std::collections::{HashMap, HashSet};
@@ -93,6 +101,10 @@ pub enum RegistrantEvent {
     Failed { aor: String, status_code: u16 },
     /// De-registration sent (shutdown or manual remove).
     Deregistered { aor: String },
+    /// A source's trunk stopped registering because its `hold_secs` ran out
+    /// with the source unreadable (see [`hold`]). Nothing was sent: no
+    /// de-REGISTER, since another node may hold the binding.
+    StoodDown { aor: String },
     /// The entry needs an address of its own and has none: it stopped
     /// registering until [`RegistrantManager::set_local_addr`] gives it one.
     AwaitingAddress { aor: String },
@@ -484,10 +496,20 @@ pub struct RegistrantEntry {
     pub state: RegistrantState,
     /// When the current registration expires.
     pub expires_at: Option<Instant>,
+    /// Until when the registrar may hold the binding it last granted. Set on
+    /// each 2xx from the granted `Expires` and left alone by a failure, so a
+    /// refresh that fails does not make a removal forget the earlier grant
+    /// (`expires_at`, which status reports, is cleared by a failure).
+    pub binding_until: Option<Instant>,
+    /// A REGISTER of this entry ended without an answer (Timer F), or was in
+    /// flight when a source update replaced the entry: the registrar may have
+    /// accepted it all the same. Cleared by any answer.
+    pub register_unanswered: bool,
     /// When to next attempt registration.
     pub next_attempt: Instant,
     /// Current backoff duration for retries after failure.
     pub backoff: Duration,
+    pub sent_contact: Option<String>, // the Contact of the last REGISTER, for [`persist`]
     /// Per-entry CSeq counter.
     pub cseq: AtomicU32,
     /// Nonce counter for digest auth.
@@ -516,6 +538,9 @@ pub struct RegistrantEntry {
     /// Fingerprint of the source row this was built from, for
     /// [`source::reconcile`]. `None` for anything not created by a source.
     pub source_fingerprint: Option<u64>,
+    /// The row's `hold_secs` (see [`hold`]). `None` for anything not created by
+    /// a source, and for a row that serves none.
+    pub hold_secs: Option<u32>,
 
     // --- IMS AKA (Phase 1) ---
     /// Authentication mode. `Digest` (default) keeps the carrier-trunk path
@@ -586,8 +611,11 @@ impl RegistrantEntry {
             contact_uri,
             state: RegistrantState::Unregistered,
             expires_at: None,
+            binding_until: None,
+            register_unanswered: false,
             next_attempt: Instant::now(),
             backoff: Duration::from_secs(5),
+            sent_contact: None,
             cseq: AtomicU32::new(1),
             nonce_counter: NonceCounter::new(),
             call_id: format!("reg-{}", uuid::Uuid::new_v4()),
@@ -598,6 +626,7 @@ impl RegistrantEntry {
             invalid_challenges: 0,
             origin: EntryOrigin::Script,
             source_fingerprint: None,
+            hold_secs: None,
             auth_mode: AuthMode::Digest,
             aka: None,
             sqn_ms: [0u8; 6],
@@ -734,6 +763,22 @@ pub struct RegistrantManager {
     /// them. Holds finished messages rather than live entries, so a removed
     /// trunk is gone from `entries` immediately.
     pending_deregistrations: std::sync::Mutex<Vec<BuiltRegister>>,
+    /// The de-REGISTERs of removed entries in flight, by Call-ID, kept to
+    /// answer a challenge (see [`removed`]).
+    draining_deregistrations: DashMap<String, removed::DrainingDeregistration>,
+    /// Call-IDs a stand-down retired and until when (see [`hold`]): a REGISTER
+    /// on one is refused, wherever it is asked.
+    stood_down_call_ids: DashMap<String, Instant>,
+    /// How many live entries have a `hold_secs`: while none does (and no drain
+    /// of one is tracked) no sweep has anything to do.
+    held_entries: std::sync::atomic::AtomicUsize,
+    /// A tracked de-registration carries a hold (see [`hold`]); cleared by the
+    /// loop's sweep once none does.
+    held_drains: std::sync::atomic::AtomicBool,
+    /// Some stood-down Call-ID is remembered; cleared by the sweep once none is.
+    tombstones_live: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    expiry_scans: std::sync::atomic::AtomicUsize,
     /// UE SA pairs to tear down: an entry moved off an address (see
     /// [`address`]), a superseded or abandoned SA set (see [`protected`]), a
     /// removed entry's sets. The manager has no kernel access; the loop and the
@@ -760,9 +805,16 @@ pub struct RegistrantManager {
     /// Set once shutdown begins (see [`lifecycle`]): no REGISTER with
     /// `Expires > 0` is started from then on.
     shutting_down: std::sync::atomic::AtomicBool,
+    /// When shutdown stops waiting for the answers to its de-REGISTERs (and the
+    /// fetches before them), set by [`deregister_all`] as the signal arrives.
+    shutdown_answer_by: std::sync::OnceLock<tokio::time::Instant>,
     /// The client transaction layer every REGISTER is sent under, attached by
     /// the dispatcher (see [`lifecycle`]).
     transactions: std::sync::OnceLock<Arc<dyn RegisterTransactions>>,
+    /// `server.instance_id`: what the Contact token (see [`contact`]) is made of.
+    instance_id: Option<String>,
+    restart: startup::RestartState, // clearing a killed process's bindings (see [`startup`])
+    source_read: hold::SourceRead,  // when the source was last read (see [`hold`])
 }
 
 /// Everything [`registration_loop`] needs to put a REGISTER on the wire.
@@ -781,6 +833,7 @@ impl RegistrantEgress {
     /// The process-wide addressing an entry without a `local_addr` uses.
     fn defaults(&self) -> EgressDefaults<'_> {
         EgressDefaults::new(self.local_addr, &self.listen_addrs)
+            .with_advertised(&self.advertised_addrs, self.advertised_address.as_deref())
     }
 }
 
@@ -803,6 +856,13 @@ impl RegistrantManager {
             egress: std::sync::OnceLock::new(),
             stream_reconcile: std::sync::OnceLock::new(),
             pending_deregistrations: std::sync::Mutex::new(Vec::new()),
+            draining_deregistrations: DashMap::new(),
+            stood_down_call_ids: DashMap::new(),
+            held_entries: std::sync::atomic::AtomicUsize::new(0),
+            held_drains: std::sync::atomic::AtomicBool::new(false),
+            tombstones_live: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            expiry_scans: std::sync::atomic::AtomicUsize::new(0),
             pending_sa_deletions: std::sync::Mutex::new(Vec::new()),
             teardowns: std::sync::Mutex::new(Vec::new()),
             ipsec: std::sync::OnceLock::new(),
@@ -812,7 +872,11 @@ impl RegistrantManager {
             refresh_window: RefreshWindow::HALF,
             max_registers_per_sec: None,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
+            shutdown_answer_by: std::sync::OnceLock::new(),
             transactions: std::sync::OnceLock::new(),
+            instance_id: None,
+            restart: startup::RestartState::default(),
+            source_read: hold::SourceRead::default(),
         }
     }
 
@@ -848,17 +912,19 @@ impl RegistrantManager {
         self.max_registers_per_sec
     }
 
+    /// The addressing REGISTERs egress with: what the loop recorded, the same
+    /// for every request of every entry. `None` until the loop has started.
+    ///
+    /// A challenged REGISTER, a refresh and a de-REGISTER must carry the
+    /// Contact the first one did, so whoever builds one asks here rather than
+    /// rebuilding the addressing from its own, differently resolved, view.
+    pub fn egress_defaults(&self) -> Option<EgressDefaults<'_>> {
+        self.egress.get().map(RegistrantEgress::defaults)
+    }
+
     /// Record how REGISTERs egress. Called once by [`registration_loop`].
     fn set_egress(&self, egress: RegistrantEgress) {
         let _ = self.egress.set(egress);
-    }
-
-    /// Take the de-registrations queued by [`Self::remove`], leaving none.
-    fn take_pending_deregistrations(&self) -> Vec<BuiltRegister> {
-        match self.pending_deregistrations.lock() {
-            Ok(mut pending) => std::mem::take(&mut *pending),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
     }
 
     /// Base for UE IPsec SPI allocation, well clear of the RFC 4303 §2.1
@@ -940,7 +1006,11 @@ impl RegistrantManager {
     /// its own leaves the trunk registered until its `Expires` runs out — long
     /// enough for a carrier to keep offering calls to a trunk that was deleted.
     /// A `Registered` entry therefore gets an `Expires: 0` REGISTER queued for
-    /// [`registration_loop`] to send (RFC 3261 §10.2.2).
+    /// [`registration_loop`] to send (RFC 3261 §10.2.2), after a fetch of the
+    /// AoR's bindings (§10.2.3) for a digest entry: the `Expires: 0` follows only
+    /// when the registrar still lists this node's Contact, so a registrar that
+    /// keeps one binding per AoR and has already bound another node is left
+    /// alone (see [`removed`]).
     ///
     /// The message is built here rather than by the loop because it needs the
     /// entry's Call-ID and next CSeq, which go away with the entry. It is
@@ -948,85 +1018,24 @@ impl RegistrantManager {
     /// leaves exactly the expiry-based cleanup that was the only behaviour
     /// before.
     pub fn remove(&self, aor: &str) -> Option<RegistrantEntry> {
+        // Past its hold nothing is sent for it, not even this (see [`hold`]).
+        if let Some(stood_down) = self.stand_down_entry(aor) {
+            return Some(stood_down);
+        }
         let deregistration = self.build_deregistration(aor);
         let removed = self.entries.remove(aor).map(|(_, entry)| entry);
         if let Some(entry) = removed.as_ref() {
+            self.hold_removed(entry.hold_secs);
             self.retire_sa_sets(entry, deregistration.as_ref());
             if let Some(message) = deregistration {
-                match self.pending_deregistrations.lock() {
-                    Ok(mut pending) => pending.push(message),
-                    Err(poisoned) => poisoned.into_inner().push(message),
-                }
+                self.queue_removed_deregistration(entry, message);
             }
+            self.forget_untracked_binding_record(entry);
             self.emit_event(RegistrantEvent::Deregistered {
                 aor: aor.to_string(),
             });
         }
         removed
-    }
-
-    /// AoR to source-row fingerprint, for the entries a source created.
-    ///
-    /// The live half of [`source::reconcile`]. Deliberately excludes YAML and
-    /// script entries, so a reconcile can neither update nor remove one.
-    pub fn source_fingerprints(&self) -> HashMap<String, u64> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.origin == EntryOrigin::Source)
-            .filter_map(|entry| {
-                entry
-                    .source_fingerprint
-                    .map(|fingerprint| (entry.aor.clone(), fingerprint))
-            })
-            .collect()
-    }
-
-    /// Whether an AoR is held by something other than a source, so a reconcile
-    /// must leave it alone and say so rather than overwrite it.
-    pub fn is_foreign_to_source(&self, aor: &str) -> bool {
-        self.entries
-            .get(aor)
-            .is_some_and(|entry| entry.origin != EntryOrigin::Source)
-    }
-
-    /// Replace a source-created entry in place, keeping its registration
-    /// identity.
-    ///
-    /// The upstream registrar should see a refresh of the binding it already
-    /// holds, not an unrelated new registration from the same trunk, so the
-    /// Call-ID carries over and the CSeq continues instead of restarting at 1
-    /// (RFC 3261 §10.2.4 / §8.1.1.5). The entry is marked due immediately, so a
-    /// rotated password takes effect on the next tick rather than at the next
-    /// refresh interval.
-    ///
-    /// Returns `false` when the AoR is gone or is not the source's to change.
-    pub fn update_from_source(&self, mut entry: RegistrantEntry) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
-        let carried = self.entries.get(&entry.aor).and_then(|existing| {
-            (existing.origin == EntryOrigin::Source).then(|| {
-                (
-                    existing.call_id.clone(),
-                    existing.cseq.load(Ordering::Relaxed),
-                )
-            })
-        });
-        let Some((call_id, cseq)) = carried else {
-            return false;
-        };
-
-        entry.call_id = call_id;
-        entry.cseq = AtomicU32::new(cseq);
-        entry.state = RegistrantState::Unregistered;
-        entry.next_attempt = Instant::now();
-
-        info!(aor = %entry.aor, "registrant updated from source");
-        if let Some(replaced) = self.entries.insert(entry.aor.clone(), entry) {
-            // The replacement starts a fresh handshake; the old one's SAs go.
-            self.retire_sa_sets(&replaced, None);
-        }
-        true
     }
 
     /// Get number of entries.
@@ -1181,7 +1190,23 @@ impl RegistrantManager {
     /// refresh window chosen by `unit` (`[0, 1)`) rather than at random, so a
     /// test can pin it.
     pub fn handle_success_with_draw(&self, aor: &str, granted_expires: u32, unit: f64) {
-        if let Some(mut entry) = self.entries.get_mut(aor) {
+        self.apply_success(aor, None, granted_expires, unit);
+    }
+
+    /// [`handle_success`](Self::handle_success) for the answer to the REGISTER
+    /// on `call_id`: applied only if the entry still holds that Call-ID, so an
+    /// answer that raced a stand-down and the entry's return is not credited to
+    /// the new registration.
+    pub fn handle_success_for(&self, aor: &str, call_id: &str, granted_expires: u32) {
+        self.apply_success(aor, Some(call_id), granted_expires, pacing::unit_draw());
+    }
+
+    fn apply_success(&self, aor: &str, call_id: Option<&str>, granted_expires: u32, unit: f64) {
+        if let Some(mut entry) = self
+            .entries
+            .get_mut(aor)
+            .filter(|entry| call_id.is_none_or(|call_id| entry.call_id == call_id))
+        {
             // A refresh, not a new registration, when the registrar still held
             // a binding granted to this entry. Not read from the state: sending
             // the refresh moved it to Registering (or Challenging on a 401),
@@ -1192,6 +1217,8 @@ impl RegistrantManager {
             let refresh_at = window.delay(granted_expires, unit);
             entry.state = RegistrantState::Registered;
             entry.expires_at = Some(Instant::now() + Duration::from_secs(granted_expires as u64));
+            entry.binding_until = entry.expires_at;
+            entry.register_unanswered = false;
             entry.next_attempt = Instant::now() + refresh_at;
             entry.failure_count = 0;
             entry.last_failure_status = None;
@@ -1208,6 +1235,7 @@ impl RegistrantManager {
             // During shutdown a binding the registrar just granted is cleared
             // straight away (see `lifecycle`); nothing acts on it meanwhile.
             let shutting_down = entry.deregistration != Deregistration::NotStarted;
+            self.persist_granted(&entry, u64::from(granted_expires));
             drop(entry);
             if shutting_down {
                 return;
@@ -1230,16 +1258,46 @@ impl RegistrantManager {
     /// registrar stops sending `Retry-After` we resume climbing from where we
     /// were rather than resetting.
     pub fn handle_failure(&self, aor: &str, status_code: u16, retry_after: Option<Duration>) {
+        self.apply_failure(aor, None, status_code, retry_after);
+    }
+
+    /// [`handle_failure`](Self::handle_failure) for the answer to the REGISTER
+    /// on `call_id`: applied only if the entry still holds that Call-ID.
+    pub fn handle_failure_for(
+        &self,
+        aor: &str,
+        call_id: &str,
+        status_code: u16,
+        retry_after: Option<Duration>,
+    ) {
+        self.apply_failure(aor, Some(call_id), status_code, retry_after);
+    }
+
+    fn apply_failure(
+        &self,
+        aor: &str,
+        call_id: Option<&str>,
+        status_code: u16,
+        retry_after: Option<Duration>,
+    ) {
+        if call_id.is_some_and(|call_id| !self.holds_call_id(aor, call_id)) {
+            return;
+        }
         if self.deregistration_owed_or_in_flight(aor) {
             // Shutting down: nothing is retried, the de-registration is over.
             self.finish_deregistration(aor, status_code);
             return;
         }
-        if let Some(mut entry) = self.entries.get_mut(aor) {
+        if let Some(mut entry) = self
+            .entries
+            .get_mut(aor)
+            .filter(|entry| call_id.is_none_or(|call_id| entry.call_id == call_id))
+        {
             self.abandon_ipsec_exchange(&mut entry);
             entry.state = RegistrantState::Failed;
             entry.failure_count += 1;
             entry.last_failure_status = Some(status_code);
+            entry.register_unanswered = status_code == 0;
             entry.expires_at = None;
 
             // Exponential backoff capped at max_retry_interval.
@@ -1319,6 +1377,9 @@ impl RegistrantManager {
         if self.is_shutting_down() {
             return Vec::new();
         }
+        // Past its hold with the source down, an entry is gone before it can be
+        // picked (see [`hold`]).
+        self.stand_down_expired();
         let mut due: Vec<(Instant, String)> = self
             .entries
             .iter()
@@ -1337,7 +1398,9 @@ impl RegistrantManager {
         due.into_iter().map(|(_, aor)| aor).collect()
     }
 
-    /// Build de-registration (Expires: 0) for all active entries.
+    /// Build a bare de-registration (`Expires: 0`, no fetch) for all registered
+    /// entries. Not what shutdown or a removal sends: those fetch first (see
+    /// [`removed`]).
     pub fn build_deregistrations(&self, defaults: EgressDefaults<'_>) -> Vec<BuiltRegister> {
         // Collect AoRs first to avoid deadlock: iter() holds a read lock on
         // each DashMap shard, and build_register() needs a write lock (get_mut).
@@ -1398,26 +1461,6 @@ impl fmt::Debug for RegistrantManager {
 /// — what a real VoLTE handset offers, so the S-CSCF/AS see the supported set.
 const IMS_ALLOW_METHODS: &str =
     "INVITE, ACK, OPTIONS, CANCEL, BYE, UPDATE, INFO, REFER, NOTIFY, MESSAGE, PRACK";
-
-/// Build a default Contact URI from the entry's username, effective address, and transport.
-///
-/// Appends `;transport=<proto>` for non-UDP transports (UDP is the default per RFC 3261).
-fn default_contact_uri(username: &str, address: SocketAddr, transport: Transport) -> String {
-    let transport_param = match transport {
-        Transport::Udp => "",
-        Transport::Tcp => ";transport=tcp",
-        Transport::Tls => ";transport=tls",
-        Transport::WebSocket => ";transport=ws",
-        Transport::WebSocketSecure => ";transport=wss",
-        Transport::Sctp => ";transport=sctp",
-    };
-    // For IMS the username is the IMPI (`user@home-domain`); the Contact
-    // userpart is just the `user` portion — otherwise we'd emit a malformed
-    // `sip:user@domain@ip:port` (two `@`). For a plain trunk username with no
-    // `@`, this is a no-op.
-    let user = username.split('@').next().unwrap_or(username);
-    format!("sip:{}@{}{}", user, address, transport_param)
-}
 
 /// Parse a registrar URI ("sip:host:port" or "sip:host") into the REGISTER
 /// Request-URI. Uses the full SIP-URI parser so host and port are split
@@ -2052,6 +2095,304 @@ mod tests {
         assert!(raw.contains("Expires: 0"));
     }
 
+    // --- De-registration of a trunk removed after its settings changed ---
+
+    const SOURCED_AOR: &str = "sip:a@carrier.example";
+
+    /// A removal's first request is the fetch of RFC 3261 §10.2.3 (no Contact, no
+    /// Expires): the `Expires: 0` follows only when the registrar lists this
+    /// node's Contact, so it cannot clear another node's binding.
+    pub(super) fn assert_is_fetch(raw: &str) {
+        assert!(raw.starts_with("REGISTER "), "not a REGISTER: {raw}");
+        assert!(!raw.contains("Expires:"), "carries an Expires: {raw}");
+        assert!(!raw.contains("Contact:"), "carries a Contact: {raw}");
+    }
+
+    fn raw_of(built: &BuiltRegister) -> String {
+        String::from_utf8_lossy(&built.message.to_bytes()).into_owned()
+    }
+
+    fn cseq_of(raw: &str) -> u32 {
+        raw.lines()
+            .find_map(|line| line.strip_prefix("CSeq: "))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|number| number.parse().ok())
+            .expect("a CSeq header")
+    }
+
+    fn call_id_of(manager: &RegistrantManager, aor: &str) -> String {
+        manager
+            .entries
+            .get(aor)
+            .map(|entry| entry.call_id.clone())
+            .expect("entry present")
+    }
+
+    /// A registered source trunk whose last REGISTER used `cseq`.
+    fn registered_source_trunk(manager: &RegistrantManager) -> u32 {
+        install_test_egress(manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+        let no_listeners = HashMap::new();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &no_listeners);
+        let built = manager
+            .build_register(SOURCED_AOR, defaults, 600)
+            .expect("a REGISTER");
+        manager.handle_success(SOURCED_AOR, 600);
+        cseq_of(&raw_of(&built))
+    }
+
+    #[test]
+    fn a_trunk_removed_right_after_an_update_is_deregistered() {
+        let manager = make_manager();
+        let last_cseq = registered_source_trunk(&manager);
+        let call_id = call_id_of(&manager, SOURCED_AOR);
+
+        assert!(manager.update_from_source(source_entry(SOURCED_AOR, 2)));
+        // Before the next tick: nothing has refreshed the binding yet.
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        let pending = manager.take_pending_deregistrations();
+        assert_eq!(pending.len(), 1, "the binding on the registrar was left");
+        let raw = raw_of(&pending[0]);
+        assert_is_fetch(&raw);
+        assert!(raw.contains(&call_id), "Call-ID {call_id} not in: {raw}");
+        assert!(cseq_of(&raw) > last_cseq, "CSeq must rise: {raw}");
+    }
+
+    #[test]
+    fn a_trunk_removed_during_the_challenge_after_an_update_is_deregistered() {
+        let manager = make_manager();
+        let last_cseq = registered_source_trunk(&manager);
+        let call_id = call_id_of(&manager, SOURCED_AOR);
+        assert!(manager.update_from_source(source_entry(SOURCED_AOR, 2)));
+
+        // The refresh went out and was challenged; its answer is in flight.
+        let no_listeners = HashMap::new();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &no_listeners);
+        let challenge = DigestChallenge {
+            realm: "carrier.example".to_string(),
+            nonce: "abc123".to_string(),
+            opaque: None,
+            qop: Some("auth".to_string()),
+            algorithm: auth::DigestAlgorithm::Md5,
+            stale: false,
+        };
+        let refresh = manager
+            .build_register(SOURCED_AOR, defaults, 600)
+            .expect("the refresh");
+        let answer = manager
+            .build_register_with_auth(SOURCED_AOR, defaults, &challenge, false, 600)
+            .expect("the answer to the challenge");
+        assert_eq!(
+            manager.state(SOURCED_AOR),
+            Some(RegistrantState::Challenging)
+        );
+        let answer_cseq = cseq_of(&raw_of(&answer));
+        assert!(cseq_of(&raw_of(&refresh)) > last_cseq);
+
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        let pending = manager.take_pending_deregistrations();
+        assert_eq!(pending.len(), 1, "the binding on the registrar was left");
+        let raw = raw_of(&pending[0]);
+        assert_is_fetch(&raw);
+        assert!(raw.contains(&call_id), "Call-ID {call_id} not in: {raw}");
+        // Above the REGISTER already in flight, so the registrar never
+        // applies that one after this.
+        assert!(cseq_of(&raw) > answer_cseq, "CSeq must rise: {raw}");
+        // Nothing left to re-create the binding or to answer.
+        assert!(manager.state(SOURCED_AOR).is_none());
+    }
+
+    #[test]
+    fn an_update_to_another_registrar_clears_the_binding_on_the_old_one() {
+        let manager = make_manager();
+        registered_source_trunk(&manager);
+        let old_call_id = call_id_of(&manager, SOURCED_AOR);
+        let mut moved = source_entry(SOURCED_AOR, 2);
+        moved.registrar_uri = "sip:registrar.other.example:5060".to_string();
+        moved.destination = "198.51.100.2:5060".parse().unwrap();
+
+        assert!(manager.update_from_source(moved));
+
+        // The binding is on the old registrar: cleared there, at once.
+        let pending = manager.take_pending_deregistrations();
+        assert_eq!(pending.len(), 1);
+        let raw = raw_of(&pending[0]);
+        assert_is_fetch(&raw);
+        assert!(raw.contains(&old_call_id), "wrong Call-ID: {raw}");
+        assert!(
+            raw.contains("registrar.carrier.com"),
+            "wrong registrar: {raw}"
+        );
+        assert_eq!(pending[0].destination, "10.0.0.1:5060".parse().unwrap());
+
+        // The new registrar holds nothing yet, so removing sends nothing.
+        assert!(manager.remove(SOURCED_AOR).is_some());
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    #[test]
+    fn an_updated_trunk_that_never_registered_sends_nothing_on_removal() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+
+        assert!(manager.update_from_source(source_entry(SOURCED_AOR, 2)));
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    #[test]
+    fn an_update_that_leaves_the_target_alone_sends_nothing_by_itself() {
+        let manager = make_manager();
+        registered_source_trunk(&manager);
+
+        assert!(manager.update_from_source(source_entry(SOURCED_AOR, 2)));
+
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    #[test]
+    fn update_and_remove_cycles_leave_no_entry_or_queued_message() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        let baseline = manager.len();
+        for cycle in 0..200u64 {
+            let aor = format!("sip:trunk{cycle}@carrier.example");
+            manager.add(source_entry(&aor, cycle));
+            manager.handle_success(&aor, 600);
+            let mut next = source_entry(&aor, cycle + 1000);
+            if cycle % 2 == 0 {
+                next.destination = "198.51.100.2:5060".parse().unwrap();
+            }
+            assert!(manager.update_from_source(next));
+            manager.remove(&aor);
+            assert!(!manager.take_pending_deregistrations().is_empty());
+        }
+
+        assert_eq!(manager.len(), baseline);
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    // --- A binding the registrar may hold without a granted `Registered` ---
+
+    fn no_listeners_defaults() -> HashMap<Transport, SocketAddr> {
+        HashMap::new()
+    }
+
+    #[test]
+    fn a_trunk_removed_after_a_failed_refresh_is_deregistered_while_the_grant_lasts() {
+        let manager = make_manager();
+        let last_cseq = registered_source_trunk(&manager);
+        // A refresh goes out and ends in a final failure: the entry reports no
+        // expiry, but the registrar still holds the earlier grant.
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        manager.build_register(SOURCED_AOR, defaults, 600);
+        manager.handle_failure(SOURCED_AOR, 503, None);
+        assert_eq!(manager.state(SOURCED_AOR), Some(RegistrantState::Failed));
+
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        let pending = manager.take_pending_deregistrations();
+        assert_eq!(pending.len(), 1, "the earlier grant was forgotten");
+        let raw = raw_of(&pending[0]);
+        assert_is_fetch(&raw);
+        assert!(cseq_of(&raw) > last_cseq + 1, "CSeq must rise: {raw}");
+    }
+
+    #[test]
+    fn a_trunk_removed_after_its_failed_refresh_s_old_grant_ran_out_sends_nothing() {
+        let manager = make_manager();
+        registered_source_trunk(&manager);
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        manager.build_register(SOURCED_AOR, defaults, 600);
+        manager.handle_failure(SOURCED_AOR, 503, None);
+        if let Some(mut entry) = manager.entries.get_mut(SOURCED_AOR) {
+            entry.binding_until = Instant::now().checked_sub(Duration::from_secs(1));
+        }
+
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    #[test]
+    fn a_trunk_removed_with_its_first_register_unanswered_is_deregistered() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        let first = manager
+            .build_register(SOURCED_AOR, defaults, 600)
+            .expect("the first REGISTER");
+        let first_cseq = cseq_of(&raw_of(&first));
+        let call_id = call_id_of(&manager, SOURCED_AOR);
+
+        assert!(manager.remove(SOURCED_AOR).is_some());
+
+        let pending = manager.take_pending_deregistrations();
+        assert_eq!(pending.len(), 1, "an in-flight REGISTER may bind later");
+        let raw = raw_of(&pending[0]);
+        assert_is_fetch(&raw);
+        assert!(raw.contains(&call_id), "wrong Call-ID: {raw}");
+        assert!(cseq_of(&raw) > first_cseq, "must outrank the first: {raw}");
+
+        // The late 200 to the first REGISTER finds no entry and makes none.
+        manager.handle_success(SOURCED_AOR, 600);
+        assert!(manager.state(SOURCED_AOR).is_none());
+        assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn a_trunk_whose_register_timed_out_is_deregistered_on_removal() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        manager.build_register(SOURCED_AOR, defaults, 600);
+        manager.handle_failure(SOURCED_AOR, 0, None);
+
+        manager.remove(SOURCED_AOR);
+
+        assert_eq!(manager.take_pending_deregistrations().len(), 1);
+    }
+
+    #[test]
+    fn a_trunk_whose_register_was_refused_leaves_nothing_to_clear() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        manager.build_register(SOURCED_AOR, defaults, 600);
+        manager.handle_failure(SOURCED_AOR, 403, None);
+
+        manager.remove(SOURCED_AOR);
+
+        assert!(manager.take_pending_deregistrations().is_empty());
+    }
+
+    #[test]
+    fn an_update_with_a_register_in_flight_still_clears_it_on_removal() {
+        let manager = make_manager();
+        install_test_egress(&manager);
+        manager.add(source_entry(SOURCED_AOR, 1));
+        let listeners = no_listeners_defaults();
+        let defaults = EgressDefaults::new("127.0.0.1:5060".parse().unwrap(), &listeners);
+        manager.build_register(SOURCED_AOR, defaults, 600);
+
+        assert!(manager.update_from_source(source_entry(SOURCED_AOR, 2)));
+        manager.remove(SOURCED_AOR);
+
+        assert_eq!(manager.take_pending_deregistrations().len(), 1);
+    }
+
     // --- De-registration on removal ---
 
     /// Stand in for what `registration_loop` installs when it starts.
@@ -2103,7 +2444,7 @@ mod tests {
         );
         let raw = String::from_utf8_lossy(&pending[0].message.to_bytes()).into_owned();
         assert!(raw.starts_with("REGISTER "), "not a REGISTER: {raw}");
-        assert!(raw.contains("Expires: 0"), "not a de-registration: {raw}");
+        assert_is_fetch(&raw);
         assert!(raw.contains("sip:alice@carrier.com"), "wrong AoR: {raw}");
     }
 
@@ -2170,7 +2511,7 @@ mod tests {
         for _ in 0..2 {
             let message = udp_rx.try_recv().expect("de-REGISTER on the wire");
             let raw = String::from_utf8_lossy(&message.data).into_owned();
-            assert!(raw.contains("Expires: 0"), "not a de-registration: {raw}");
+            assert_is_fetch(&raw);
         }
         assert!(udp_rx.try_recv().is_err(), "sent more than it reported");
     }

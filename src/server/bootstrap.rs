@@ -127,7 +127,11 @@ fn init_registrant_source(
     use crate::registrant::source::{DatabaseSource, HttpSource, RegistrantSource};
 
     let source = match registrant_config.backend {
-        RegistrantBackendType::Static => return,
+        // No source to wait for: what is configured is all there is.
+        RegistrantBackendType::Static => {
+            manager.mark_source_loaded();
+            return;
+        }
         RegistrantBackendType::Database => {
             // Config load refuses `database` without the block, so this is
             // unreachable; log rather than panic if it ever is not.
@@ -154,6 +158,9 @@ fn init_registrant_source(
 
     let source = Arc::new(source);
     crate::registrant::source::set_source(Arc::clone(&source));
+    manager.set_credential_lookup(
+        Arc::clone(&source) as Arc<dyn crate::registrant::source::CredentialLookup>
+    );
     let loop_manager = Arc::clone(manager);
     tokio::spawn(async move {
         crate::registrant::source::reconcile_loop(loop_manager, source).await;
@@ -179,6 +186,31 @@ pub(crate) fn instance_id(config: &Config) -> String {
         .and_then(|server| server.instance_id.clone())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "siphon".to_string())
+}
+
+/// `server.instance_id` or `HOSTNAME`, when one of them names this node.
+pub(crate) fn explicit_instance_id(config: &Config) -> Option<String> {
+    let (id, explicit) = resolve_instance_id(
+        config
+            .server
+            .as_ref()
+            .and_then(|server| server.instance_id.as_deref()),
+        std::env::var("HOSTNAME").ok().as_deref(),
+    );
+    explicit.then_some(id)
+}
+
+/// The id from `configured`, else `hostname`, else the built-in `"siphon"`;
+/// and whether it names this node. The built-in is the same on every node that
+/// sets neither, so it names none.
+pub(crate) fn resolve_instance_id(
+    configured: Option<&str>,
+    hostname: Option<&str>,
+) -> (String, bool) {
+    match configured.or(hostname) {
+        Some(id) => (id.to_string(), true),
+        None => ("siphon".to_string(), false),
+    }
 }
 
 /// Reconcile a new IPsec manager with what a previous process left behind, and
@@ -306,6 +338,44 @@ pub(super) async fn init_presence_redis_backend(redis: &crate::config::RedisBack
     if let Some(shared) = shared {
         store.set_shared(shared);
     }
+}
+
+/// Keep the registrant's granted bindings in the registrar's Redis, so a
+/// restart can de-register what a killed process left (own key prefix, no
+/// credential in any record). The registrant picks the store up when it is
+/// ready for it.
+#[cfg(feature = "redis-backend")]
+pub(super) async fn init_registrant_bindings(
+    redis: &crate::config::RedisBackendConfig,
+    instance_id: String,
+) {
+    let target = redis.target.clone();
+    let key_prefix = redis.registrant_key_prefix.clone();
+    let ttl_slack_secs = u64::from(redis.ttl_slack_secs);
+    // Its own connection, retried until it answers as the registrar's is: a
+    // Redis in a maintenance window at boot must not mean no clean-up ever.
+    tokio::spawn(async move {
+        let connection = super::registrar_backend::connect_and_hand_on(
+            "the registrant's bindings",
+            super::registrar_backend::RETRY_INTERVAL,
+            || crate::redis_target::RedisConnection::connect(target.clone()),
+        )
+        .await;
+        crate::registrant::persist::publish_store(crate::registrant::persist::BindingStore::redis(
+            connection,
+            instance_id,
+            key_prefix,
+            ttl_slack_secs,
+        ));
+    });
+}
+
+/// Stand-in when the `redis-backend` feature is off: the bindings are not kept.
+#[cfg(not(feature = "redis-backend"))]
+pub(super) async fn init_registrant_bindings(
+    _redis: &crate::config::RedisBackendConfig,
+    _instance_id: String,
+) {
 }
 
 /// Stand-in when the `redis-backend` feature is off.
@@ -668,6 +738,11 @@ pub fn li_manager() -> Option<crate::li::LiManager> {
     LI_MANAGER.get().cloned()
 }
 
+/// [`li_manager`] without the clone, for the per-frame outbound tap.
+pub fn li_manager_ref() -> Option<&'static crate::li::LiManager> {
+    LI_MANAGER.get()
+}
+
 pub(super) fn init_li(config: &Config) -> Option<LiState> {
     let li_config = config.lawful_intercept.as_ref()?;
     if !li_config.enabled {
@@ -987,6 +1062,14 @@ pub(super) fn init_registrant(
 
     init_registrant_source(manager, config, registrant_config);
 
+    // With the registrar on Redis, the bindings this process holds are kept
+    // there, and a restart clears the ones it left (see `registrant::startup`).
+    if config.registrar.backend == crate::config::RegistrarBackendType::Redis {
+        tokio::spawn(crate::registrant::startup::run_startup_cleanup(Arc::clone(
+            manager,
+        )));
+    }
+
     // Spawn background registration loop
     let loop_manager = Arc::clone(manager);
     tokio::spawn(async move {
@@ -1103,7 +1186,12 @@ pub(super) async fn spawn_li_tasks(li_state: Option<LiState>, config: &Config) {
     // Spawn X2 IRI delivery task
     if let Some(ref x2_config) = li_config.x2 {
         let x2_arc = Arc::new(x2_config.clone());
-        tokio::spawn(crate::li::x2::delivery_task(iri_rx, x2_arc));
+        let network_function_id = li_config.x2_network_function_id().map(str::to_string);
+        tokio::spawn(crate::li::x2::delivery_task(
+            iri_rx,
+            x2_arc,
+            network_function_id,
+        ));
         info!("X2 IRI delivery task started");
     } else {
         tokio::spawn(async move {
@@ -1381,4 +1469,32 @@ pub(super) async fn init_gateway_allow_set(
     }
     crate::firewall::gateways::install(Arc::clone(&allow_set));
     tokio::spawn(allow_set.run());
+}
+
+#[cfg(test)]
+mod instance_identity_tests {
+    use super::*;
+
+    /// The built-in "siphon" fallback is the same on every node that sets
+    /// neither `server.instance_id` nor `HOSTNAME`: it names no node.
+    #[test]
+    fn the_built_in_fallback_is_not_an_explicit_identity() {
+        assert_eq!(
+            resolve_instance_id(None, None),
+            (String::from("siphon"), false)
+        );
+        assert_eq!(
+            resolve_instance_id(Some("edge-1"), Some("host")),
+            (String::from("edge-1"), true)
+        );
+        assert_eq!(
+            resolve_instance_id(None, Some("host")),
+            (String::from("host"), true)
+        );
+        // The same name, configured, is a choice.
+        assert_eq!(
+            resolve_instance_id(Some("siphon"), None),
+            (String::from("siphon"), true)
+        );
+    }
 }

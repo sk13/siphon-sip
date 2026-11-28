@@ -788,6 +788,48 @@ impl MediaBackend {
         }
     }
 
+    /// Single-leg UAS **offer**: the engine's own SDP offer for a call whose
+    /// INVITE carried no SDP (RFC 3261 §13.2.1), to go in the 2xx. The caller's
+    /// answer, from its ACK, completes it through
+    /// [`Self::complete_offer_local`]. Native `siphon-rtp` backend only, and
+    /// only an engine that lists `offer_local` in its `node_info` features.
+    pub async fn offer_local(
+        &self,
+        call_id: &str,
+        from_tag: &str,
+        flags: &NgFlags,
+    ) -> Result<String, RtpEngineError> {
+        match self {
+            Self::SiphonRtp(client) => client.offer_local(call_id, from_tag, flags).await,
+            Self::RtpEngine(_) | Self::RtpProxy(_) => Err(RtpEngineError::Protocol(
+                "offer_local is only supported by the native siphon-rtp backend".to_string(),
+            )),
+        }
+    }
+
+    /// Complete an [`Self::offer_local`] with the caller's answer: `from_tag`
+    /// is the caller's tag and `to_tag` the one the 2xx carried. A refused
+    /// answer leaves the engine call pending, so the caller of this deletes it.
+    pub async fn complete_offer_local(
+        &self,
+        call_id: &str,
+        from_tag: &str,
+        to_tag: &str,
+        sdp: &[u8],
+        flags: &NgFlags,
+    ) -> Result<(), RtpEngineError> {
+        match self {
+            Self::SiphonRtp(client) => {
+                client
+                    .complete_offer_local(call_id, from_tag, to_tag, sdp, flags)
+                    .await
+            }
+            Self::RtpEngine(_) | Self::RtpProxy(_) => Err(RtpEngineError::Protocol(
+                "offer_local is only supported by the native siphon-rtp backend".to_string(),
+            )),
+        }
+    }
+
     /// Grow a call the engine answered itself (`answer_local`) into a relay
     /// toward a far party: the engine binds a far leg behind the caller's
     /// answer and returns the SDP offer for it. The callee's SDP then completes
@@ -920,6 +962,23 @@ impl MediaBackend {
             Self::RtpEngine(set) => set.offer(call_id, from_tag, sdp, flags).await,
             Self::SiphonRtp(client) => client.reoffer(call_id, from_tag, sdp, flags).await,
             Self::RtpProxy(client) => client.offer(call_id, from_tag, sdp, flags).await,
+        }
+    }
+
+    /// [`Self::reoffer`] for a party that was already told its ports and cannot
+    /// be given others: the native engine's replacement of a call whose codec
+    /// changed (new ports, attachments dropped) is refused as an error instead.
+    /// The other backends re-offer as they always do.
+    pub async fn reoffer_in_place(
+        &self,
+        call_id: &str,
+        from_tag: &str,
+        sdp: &[u8],
+        flags: &NgFlags,
+    ) -> Result<Vec<u8>, RtpEngineError> {
+        match self {
+            Self::SiphonRtp(client) => client.reoffer_in_place(call_id, from_tag, sdp, flags).await,
+            _ => self.reoffer(call_id, from_tag, sdp, flags).await,
         }
     }
 
@@ -1095,6 +1154,67 @@ impl MediaBackend {
             }),
             Self::RtpProxy(_) => Err(RtpEngineError::Unsupported {
                 operation: "detach_ws_bridge",
+                backend: "rtpproxy",
+            }),
+        }
+    }
+
+    /// Stream both legs of an answered two-party call to one duplex stereo
+    /// WebSocket and isolate the parties from each other.
+    ///
+    /// A native `siphon-rtp` extension, refused rather than hollow-successful
+    /// on the others: a split *replaces* the call's direct path between the
+    /// parties, so an `Ok(())` from a backend that cannot do it would read as
+    /// "both parties are on the bot" while they still hear each other.
+    pub async fn attach_ws_split(
+        &self,
+        call_id: &str,
+        from_tag: &str,
+        ws_uri: &str,
+        sample_rate: Option<u32>,
+        offerer_profile: Option<&NgFlags>,
+        answerer_profile: Option<&NgFlags>,
+    ) -> Result<(), RtpEngineError> {
+        match self {
+            Self::SiphonRtp(client) => {
+                client
+                    .attach_ws_split(
+                        call_id,
+                        from_tag,
+                        ws_uri,
+                        sample_rate,
+                        offerer_profile,
+                        answerer_profile,
+                    )
+                    .await
+            }
+            Self::RtpEngine(_) => Err(RtpEngineError::Unsupported {
+                operation: "attach_ws_split",
+                backend: "rtpengine",
+            }),
+            Self::RtpProxy(_) => Err(RtpEngineError::Unsupported {
+                operation: "attach_ws_split",
+                backend: "rtpproxy",
+            }),
+        }
+    }
+
+    /// End a call's split and put the direct path back, without a re-INVITE.
+    /// Idempotent on siphon-rtp; unsupported on the other backends for the
+    /// same reason as [`Self::attach_ws_split`].
+    pub async fn detach_ws_split(
+        &self,
+        call_id: &str,
+        from_tag: &str,
+    ) -> Result<(), RtpEngineError> {
+        match self {
+            Self::SiphonRtp(client) => client.detach_ws_split(call_id, from_tag).await,
+            Self::RtpEngine(_) => Err(RtpEngineError::Unsupported {
+                operation: "detach_ws_split",
+                backend: "rtpengine",
+            }),
+            Self::RtpProxy(_) => Err(RtpEngineError::Unsupported {
+                operation: "detach_ws_split",
                 backend: "rtpproxy",
             }),
         }
@@ -1577,6 +1697,54 @@ mod tests {
     /// cannot do it must refuse rather than answer `Ok(())` — a hollow success
     /// would read as "both parties are on the media server" while they are in
     /// fact still relaying to each other.
+    /// A split isolates the two parties, so a backend that cannot do it must
+    /// refuse rather than answer `Ok(())`.
+    #[tokio::test]
+    async fn ws_split_verbs_are_refused_on_rtpengine_and_rtpproxy() {
+        let rtpengine = MediaBackend::RtpEngine(Arc::new(
+            RtpEngineSet::new(vec![(dead_address(), 200, 1)])
+                .await
+                .unwrap(),
+        ));
+        let rtpproxy = MediaBackend::RtpProxy(
+            RtpProxyClientSet::new(vec![(dead_address(), 200, 1)], 0)
+                .await
+                .unwrap(),
+        );
+
+        for (backend, name) in [(&rtpengine, "rtpengine"), (&rtpproxy, "rtpproxy")] {
+            let error = backend
+                .attach_ws_split(
+                    "call-1",
+                    "tag-a",
+                    "wss://bot.example.net/s",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RtpEngineError::Unsupported { operation: "attach_ws_split", backend: b } if b == name
+                ),
+                "{name} must refuse attach_ws_split, got {error:?}"
+            );
+            let error = backend
+                .detach_ws_split("call-1", "tag-a")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RtpEngineError::Unsupported { operation: "detach_ws_split", backend: b } if b == name
+                ),
+                "{name} must refuse detach_ws_split, got {error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ws_bridge_verbs_are_refused_on_rtpengine_and_rtpproxy() {
         let rtpengine = MediaBackend::RtpEngine(Arc::new(
@@ -1920,6 +2088,7 @@ mod tests {
             ws_uri: None,
             ws_tee: None,
             ws_bridge_attached: false,
+            ws_split_attached: false,
             bridge_sides: None,
             created_at: std::time::Instant::now(),
         }

@@ -96,12 +96,14 @@ pub async fn registration_loop(manager: Arc<RegistrantManager>, context: Registr
 
     loop {
         tokio::time::sleep(tick_interval).await;
+        // A restart's de-REGISTER is checked once more right before it can go.
+        manager.release_startup_deregistrations().await;
         run_tick(&manager, &context, egress, limiter.as_mut());
     }
 }
 
 /// One pass of [`registration_loop`].
-fn run_tick(
+pub(super) fn run_tick(
     manager: &Arc<RegistrantManager>,
     context: &RegistrationLoopContext,
     egress: &RegistrantEgress,
@@ -119,6 +121,8 @@ fn run_tick(
     // handshake installs fresh ones), superseded or abandoned SA sets, and
     // those of removed entries whose de-REGISTER went unanswered.
     manager.expire_teardowns(std::time::Instant::now());
+    manager.expire_removed_deregistrations(std::time::Instant::now());
+    manager.sweep_tombstones(std::time::Instant::now());
     delete_queued_sas(manager, context, egress);
 
     // Shutting down: nothing is started, and the sockets and connections stay
@@ -441,6 +445,7 @@ fn outbound_message(egress: &RegistrantEgress, built: &BuiltRegister) -> Outboun
     }
 
     OutboundMessage {
+        relayed: false,
         followups: None,
         connection_id: ConnectionId::default(),
         transport: built.transport,
@@ -525,6 +530,7 @@ fn send_registrant_message(
 ) {
     if let Err(error) = send_register(manager, outbound, egress, &built) {
         warn!(destination = %built.destination, %error, "failed to send de-REGISTER");
+        manager.removed_deregistration_ended(&built.branch, "not sent");
     }
 }
 
@@ -541,7 +547,9 @@ fn send_registrant_message(
 /// moving one to a new address, not a challenge answered meanwhile.
 ///
 /// Every registered entry sends `Expires: 0` on its registration's Call-ID
-/// (TS 24.229 5.1.1.6), from the address it registered from (its own
+/// (TS 24.229 5.1.1.6; a digest entry's is preceded by a fetch and goes only
+/// when the registrar still lists this node's Contact, and the whole exchange
+/// fits the [`SHUTDOWN_ANSWER_WAIT`] bound or sends nothing), from the address it registered from (its own
 /// `local_addr` included) and, for an IMS UE, over its SA set; one whose
 /// REGISTER is in flight sends it when that is answered (see the `lifecycle`
 /// module). The entries are kept rather than removed: their answers, a
@@ -549,7 +557,8 @@ fn send_registrant_message(
 /// their sockets open while they do. De-REGISTERs of entries removed before
 /// the shutdown and not yet sent go out too.
 ///
-/// Returns how many de-registrations were sent.
+/// Returns how many de-registrations were started (the fetch counts for a
+/// digest entry).
 pub fn deregister_all(manager: &RegistrantManager, outbound: &OutboundRouter) -> usize {
     let Some(egress) = manager.egress.get() else {
         // The loop never started, so nothing ever registered.
@@ -557,6 +566,10 @@ pub fn deregister_all(manager: &RegistrantManager, outbound: &OutboundRouter) ->
         return 0;
     };
 
+    // Counted from the signal: an answer to a fetch after this sends nothing.
+    let _ = manager
+        .shutdown_answer_by
+        .set(tokio::time::Instant::now() + SHUTDOWN_ANSWER_WAIT);
     let mut sent = 0;
     let removed = manager.take_pending_deregistrations();
     for built in manager
@@ -585,13 +598,20 @@ pub async fn await_deregistrations(
     manager: &RegistrantManager,
     deadline: tokio::time::Instant,
 ) -> bool {
+    let mut ended = true;
     while manager.deregistrations_pending() {
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            ended = false;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    true
+    // The records of the bindings just cleared go before the process does, or
+    // the next start would clear them again.
+    if let Some(store) = manager.restart.bindings.get() {
+        store.flush(Duration::from_secs(2)).await;
+    }
+    ended
 }
 
 /// The most shutdown spends deleting the SA sets left after that wait.

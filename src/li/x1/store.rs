@@ -183,15 +183,37 @@ impl StoredDestination {
 }
 
 /// The destination store, keyed by DID.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DestinationStore {
     destinations: Arc<DashMap<DId, StoredDestination>>,
+    /// Woken when a destination is modified or removed: a delivery to it that
+    /// is under way may no longer be provisioned
+    /// ([`DestinationStore::subscribe`]).
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for DestinationStore {
+    fn default() -> Self {
+        Self {
+            destinations: Arc::default(),
+            changed: Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
 }
 
 impl DestinationStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A receiver woken whenever a destination is modified or removed.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        self.changed.send_modify(|count| *count += 1);
     }
 
     /// Create a destination. Refuses a DID that already exists.
@@ -245,6 +267,8 @@ impl DestinationStore {
             ));
         }
         existing.details = details;
+        drop(existing);
+        self.notify_changed();
         Ok(())
     }
 
@@ -253,7 +277,8 @@ impl DestinationStore {
     /// The caller must have already checked that no task references it — see
     /// [`TaskStore::tasks_referencing`].
     pub fn remove(&self, d_id: DId) -> Result<StoredDestination, X1Error> {
-        self.destinations
+        let removed = self
+            .destinations
             .remove(&d_id)
             .map(|(_, destination)| destination)
             .ok_or_else(|| {
@@ -261,12 +286,15 @@ impl DestinationStore {
                     ErrorCode::DidDoesNotExist,
                     format!("destination {d_id} is not provisioned"),
                 )
-            })
+            });
+        self.notify_changed();
+        removed
     }
 
     /// Remove every destination.
     pub fn remove_all(&self) {
         self.destinations.clear();
+        self.notify_changed();
     }
 
     /// Look one up.
@@ -336,6 +364,12 @@ pub struct TaskStore {
     /// progress, so a session decided as "no warrant" a moment earlier must be
     /// decided again rather than trusted.
     generation: Arc<AtomicU64>,
+    /// How many tasks are provisioned, readable without walking the map: the
+    /// gate of work that is only owed while a warrant exists.
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Carries the generation to whoever acts on a change as it happens
+    /// ([`TaskStore::subscribe`]), rather than at the next message of a call.
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl TaskStore {
@@ -347,7 +381,18 @@ impl TaskStore {
             destinations,
             content_capability,
             generation: Arc::new(AtomicU64::new(0)),
+            active: Arc::default(),
+            changed: Arc::new(tokio::sync::watch::channel(0).0),
         }
+    }
+
+    /// A receiver that is woken whenever the provisioning generation moves:
+    /// a task activated, modified or deactivated, or the set replaced.
+    ///
+    /// The value is the generation. A receiver that is slow sees the newest
+    /// one only, which is all a re-scan needs.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// The current provisioning generation.
@@ -357,6 +402,31 @@ impl TaskStore {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Whether any task is provisioned: one relaxed load.
+    pub fn any_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed) > 0
+    }
+
+    /// Store a task, counting it when it is new. The count moves with the map
+    /// entry itself, one for one, so it is exact however the threads that
+    /// provision interleave.
+    fn insert_task(&self, x_id: XId, task: StoredTask) {
+        if self.tasks.insert(x_id, task).is_none() {
+            self.active.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove every task, uncounting each as it goes. How many were removed.
+    fn clear_tasks(&self) -> usize {
+        let mut removed = 0;
+        self.tasks.retain(|_, _| {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            removed += 1;
+            false
+        });
+        removed
+    }
+
     /// Invalidate every cached matching decision.
     ///
     /// Called from each mutation that can change what matches. It is
@@ -364,7 +434,17 @@ impl TaskStore {
     /// missed interception is not survivable, so every session is re-decided
     /// rather than reasoning about which ones could have been affected.
     fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        // `send_replace` stores the value with no receiver listening too, so
+        // a subscriber that arrives later still reads the current one.
+        self.changed.send_replace(generation);
+    }
+
+    /// How many receivers are listening for a change. For tests of the
+    /// tasks that stop when what they serve is gone.
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.changed.receiver_count()
     }
 
     /// The matching index this store maintains.
@@ -546,7 +626,7 @@ impl TaskStore {
         }
         self.validate(&details)?;
         self.index.index(x_id, &details.target_identifiers);
-        self.tasks.insert(
+        self.insert_task(
             x_id,
             StoredTask {
                 details,
@@ -598,22 +678,22 @@ impl TaskStore {
     pub fn deactivate(&self, x_id: XId) -> Result<StoredTask, X1Error> {
         self.index.remove(x_id);
         self.bump_generation();
-        self.tasks
-            .remove(&x_id)
-            .map(|(_, task)| task)
-            .ok_or_else(|| {
-                X1Error::new(
-                    ErrorCode::XidDoesNotExist,
-                    format!("task {x_id} is not provisioned"),
-                )
-            })
+        let removed = self.tasks.remove(&x_id);
+        if removed.is_some() {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed.map(|(_, task)| task).ok_or_else(|| {
+            X1Error::new(
+                ErrorCode::XidDoesNotExist,
+                format!("task {x_id} is not provisioned"),
+            )
+        })
     }
 
     /// Deactivate every task, returning how many were removed.
     pub fn deactivate_all(&self) -> usize {
-        let count = self.tasks.len();
         self.index.clear();
-        self.tasks.clear();
+        let count = self.clear_tasks();
         self.bump_generation();
         count
     }
@@ -713,11 +793,11 @@ impl TaskStore {
     /// Replace the whole task set — used when reloading provisioned state.
     pub fn replace_all(&self, tasks: Vec<TaskDetails>) {
         self.index.clear();
-        self.tasks.clear();
+        self.clear_tasks();
         for details in tasks {
             let x_id = details.x_id;
             self.index.index(x_id, &details.target_identifiers);
-            self.tasks.insert(
+            self.insert_task(
                 x_id,
                 StoredTask {
                     details,
@@ -728,6 +808,9 @@ impl TaskStore {
                 },
             );
         }
+        // A replaced set changes what matches as much as an activation does,
+        // and a decision cached before it must not be trusted.
+        self.bump_generation();
     }
 }
 
@@ -785,6 +868,100 @@ mod tests {
 
     fn stores_with_content() -> (DestinationStore, TaskStore) {
         stores(ContentCapability::Available)
+    }
+
+    // -- the active-task gate -------------------------------------------
+
+    /// The gate is read without a lock, so it has to be exact however the
+    /// provisioning threads interleave: a stale zero is a warrant that is not
+    /// looked for.
+    #[test]
+    fn the_active_count_is_exact_under_concurrent_provisioning() {
+        let (destinations, tasks) = stores_with_content();
+        let details = destination(DeliveryType::X2AndX3);
+        let d_id = details.d_id;
+        destinations.create(details).unwrap();
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let tasks = tasks.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5_000 {
+                        let provisioned = task(DeliveryType::X2AndX3, vec![d_id]);
+                        let x_id = provisioned.x_id;
+                        tasks.activate(provisioned).unwrap();
+                        tasks.deactivate(x_id).unwrap();
+                    }
+                    // One stays.
+                    tasks
+                        .activate(task(DeliveryType::X2AndX3, vec![d_id]))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(tasks.len(), 16);
+        assert_eq!(tasks.active.load(Ordering::Relaxed), 16);
+        assert!(tasks.any_active());
+        assert_eq!(tasks.deactivate_all(), 16);
+        assert_eq!(tasks.active.load(Ordering::Relaxed), 0);
+        assert!(!tasks.any_active());
+    }
+
+    // -- generation changes ---------------------------------------------
+
+    #[test]
+    fn replacing_the_task_set_moves_the_generation() {
+        let (destinations, tasks) = stores_with_content();
+        let details = destination(DeliveryType::X2AndX3);
+        let d_id = details.d_id;
+        destinations.create(details).unwrap();
+        let before = tasks.generation();
+        tasks.replace_all(vec![task(DeliveryType::X2AndX3, vec![d_id])]);
+        assert!(tasks.generation() > before);
+        assert_eq!(tasks.len(), 1);
+    }
+
+    #[test]
+    fn every_mutation_wakes_a_subscriber_with_the_new_generation() {
+        let (destinations, tasks) = stores_with_content();
+        let details = destination(DeliveryType::X2AndX3);
+        let d_id = details.d_id;
+        destinations.create(details).unwrap();
+        let mut receiver = tasks.subscribe();
+        assert!(!receiver.has_changed().unwrap());
+
+        let activated = task(DeliveryType::X2AndX3, vec![d_id]);
+        let x_id = activated.x_id;
+        tasks.activate(activated.clone()).unwrap();
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), tasks.generation());
+
+        tasks.modify(activated).unwrap();
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), tasks.generation());
+
+        tasks.deactivate(x_id).unwrap();
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), tasks.generation());
+
+        tasks.replace_all(Vec::new());
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), tasks.generation());
+    }
+
+    #[test]
+    fn a_subscriber_that_arrives_late_reads_the_current_generation() {
+        let (destinations, tasks) = stores_with_content();
+        let details = destination(DeliveryType::X2AndX3);
+        let d_id = details.d_id;
+        destinations.create(details).unwrap();
+        tasks
+            .activate(task(DeliveryType::X2AndX3, vec![d_id]))
+            .unwrap();
+        let receiver = tasks.subscribe();
+        assert_eq!(*receiver.borrow(), tasks.generation());
     }
 
     // -- destination lifecycle ------------------------------------------

@@ -2632,6 +2632,72 @@ fn rejects_echo_tuning_on_backends_that_cannot_express_it() {
 }
 
 #[test]
+fn parses_media_profile_webrtc_auto_on_either_half() {
+    let yaml = ws_profile_yaml(
+        RTPENGINE_BACKEND,
+        "      offer:\n        webrtc: auto\n        transport_protocol: \"RTP/AVP\"\n      \
+         answer:\n        webrtc: auto\n",
+    );
+    let config = Config::from_str(&yaml).unwrap();
+    let media = config.media.unwrap();
+    let profile = media.profiles.get("voice_ai_custom").unwrap();
+    assert_eq!(profile.offer.webrtc, Some(crate::config::WebrtcMode::Auto));
+    assert_eq!(profile.answer.webrtc, Some(crate::config::WebrtcMode::Auto));
+}
+
+#[test]
+fn media_profile_webrtc_defaults_unset() {
+    let yaml = ws_profile_yaml(
+        RTPENGINE_BACKEND,
+        "      offer:\n        replace: [\"origin\"]\n      answer: {}\n",
+    );
+    let media = Config::from_str(&yaml).unwrap().media.unwrap();
+    let profile = media.profiles.get("voice_ai_custom").unwrap();
+    assert!(profile.offer.webrtc.is_none());
+    assert!(profile.answer.webrtc.is_none());
+}
+
+/// `webrtc: on` would read as "always WebRTC", which is `transport_protocol`.
+/// Only `auto` exists, and anything else fails the load naming the key.
+#[test]
+fn rejects_media_profile_webrtc_other_than_auto() {
+    for value in ["on", "true", "force", "\"\""] {
+        let yaml = ws_profile_yaml(
+            RTPENGINE_BACKEND,
+            &format!("      offer:\n        webrtc: {value}\n      answer: {{}}\n"),
+        );
+        let error = Config::from_str(&yaml).expect_err("only `auto` is a webrtc mode");
+        assert!(
+            error.to_string().contains("auto"),
+            "{value}: the error should name the one valid value: {error}"
+        );
+    }
+}
+
+/// The WebRTC set requires `rtcp-mux`, which rtpproxy cannot express: refused
+/// at load rather than a browser leg that is offered something it rejects.
+#[test]
+fn rejects_media_profile_webrtc_auto_on_rtpproxy() {
+    let yaml = ws_profile_yaml(
+        RTPPROXY_BACKEND,
+        "      offer:\n        webrtc: auto\n      answer: {}\n",
+    );
+    let error = Config::from_str(&yaml).expect_err("rtpproxy cannot honour webrtc: auto");
+    let message = error.to_string();
+    assert!(message.contains("webrtc"), "{message}");
+    assert!(message.contains("rtpproxy"), "{message}");
+}
+
+#[test]
+fn accepts_media_profile_webrtc_auto_on_siphon_rtp() {
+    let yaml = ws_profile_yaml(
+        SIPHON_RTP_BACKEND,
+        "      offer:\n        webrtc: auto\n      answer: {}\n",
+    );
+    Config::from_str(&yaml).expect("the native engine honours the WebRTC set");
+}
+
+#[test]
 fn rejects_media_profile_bad_rtcp_mux_token() {
     let yaml = ws_profile_yaml(
         SIPHON_RTP_BACKEND,
@@ -3971,6 +4037,120 @@ fn parses_lawful_intercept_defaults() {
 
     // An empty block is enough to switch content delivery on.
     assert!(li.x3.unwrap().enabled);
+}
+
+/// A config with X2, and an X1 block only when `ne_identifier` is given.
+fn x2_nfid_yaml(enabled: bool, ne_identifier: Option<&str>, x2_nfid: Option<&str>) -> String {
+    let mut yaml = format!(
+        concat!(
+            "listen:\n",
+            "  udp:\n",
+            "    - \"0.0.0.0:5060\"\n",
+            "domain:\n",
+            "  local:\n",
+            "    - \"example.com\"\n",
+            "script:\n",
+            "  path: \"scripts/proxy_default.py\"\n",
+            "lawful_intercept:\n",
+            "  enabled: {}\n",
+        ),
+        enabled
+    );
+    if let Some(identifier) = ne_identifier {
+        yaml.push_str(&format!(
+            concat!(
+                "  x1:\n",
+                "    listen: \"127.0.0.1:8443\"\n",
+                "    ne_identifier: \"{}\"\n",
+                "    tls:\n",
+                "      certificate: \"/etc/siphon/li/x1.crt\"\n",
+                "      private_key: \"/etc/siphon/li/x1.key\"\n",
+                "      client_ca: \"/etc/siphon/li/admf-ca.pem\"\n",
+            ),
+            identifier
+        ));
+    }
+    yaml.push_str("  x2:\n    delivery_address: \"192.0.2.50:6543\"\n");
+    if let Some(identifier) = x2_nfid {
+        yaml.push_str(&format!("    network_function_id: \"{identifier}\"\n"));
+    }
+    yaml
+}
+
+#[test]
+fn x2_network_function_id_is_its_own_key() {
+    let config = Config::from_str(&x2_nfid_yaml(
+        true,
+        Some("siphon-ne-1"),
+        Some("siphon-nf-9"),
+    ))
+    .expect("a valid NFID loads");
+    let li = config.lawful_intercept.expect("lawful_intercept");
+    assert_eq!(
+        li.x2
+            .as_ref()
+            .and_then(|x2| x2.network_function_id.as_deref()),
+        Some("siphon-nf-9")
+    );
+    assert_eq!(
+        li.x2_network_function_id(),
+        Some("siphon-nf-9"),
+        "the explicit key wins over x1.ne_identifier"
+    );
+}
+
+#[test]
+fn x2_network_function_id_defaults_to_the_x1_ne_identifier() {
+    let config = Config::from_str(&x2_nfid_yaml(true, Some("siphon-ne-1"), None)).expect("loads");
+    let li = config.lawful_intercept.expect("lawful_intercept");
+    assert!(li
+        .x2
+        .as_ref()
+        .is_some_and(|x2| x2.network_function_id.is_none()));
+    assert_eq!(li.x2_network_function_id(), Some("siphon-ne-1"));
+}
+
+#[test]
+fn x2_network_function_id_is_absent_when_neither_is_set() {
+    let config = Config::from_str(&x2_nfid_yaml(true, None, None)).expect("loads");
+    let li = config.lawful_intercept.expect("lawful_intercept");
+    assert_eq!(li.x2_network_function_id(), None);
+}
+
+#[test]
+fn an_unusable_x2_network_function_id_is_refused_at_load() {
+    let too_long = "a".repeat(256);
+    for (nfid, reason) in [
+        ("", "it is empty"),
+        (too_long.as_str(), "over the 255 allowed"),
+        ("siphon\\nne", "control character"),
+    ] {
+        let error = Config::from_str(&x2_nfid_yaml(true, Some("siphon-ne-1"), Some(nfid)))
+            .expect_err("an unusable NFID must not load")
+            .to_string();
+        assert!(error.contains("Network Function ID"), "{error}");
+        assert!(error.contains(reason), "{reason}: {error}");
+        assert!(
+            error.contains("lawful_intercept.x2.network_function_id"),
+            "the error names the key to fix: {error}"
+        );
+    }
+}
+
+/// The value taken from `x1.ne_identifier` is held to the same limits, since
+/// it is what goes on the wire.
+#[test]
+fn an_unusable_ne_identifier_is_refused_when_it_becomes_the_nfid() {
+    let too_long = "a".repeat(300);
+    let error = Config::from_str(&x2_nfid_yaml(true, Some(&too_long), None))
+        .expect_err("an over-long defaulted NFID must not load")
+        .to_string();
+    assert!(error.contains("over the 255 allowed"), "{error}");
+
+    // An explicit NFID makes the X1 identifier irrelevant to X2.
+    assert!(Config::from_str(&x2_nfid_yaml(true, Some(&too_long), Some("siphon-ne-1"))).is_ok());
+    // And a disabled block is not validated at all.
+    assert!(Config::from_str(&x2_nfid_yaml(false, Some(&too_long), None)).is_ok());
 }
 
 #[test]
@@ -6801,4 +6981,138 @@ fn accepts_srs_app_naming_a_control_app() {
         config.srs.and_then(|srs| srs.app).as_deref(),
         Some("recorder")
     );
+}
+/// The registrant's persisted bindings ride the registrar's Redis under a
+/// prefix of their own, defaulted apart from the registrar's keyspace.
+#[test]
+fn registrar_redis_registrant_key_prefix_defaults_and_overrides() {
+    let config = Config::from_str(&backend_yaml(
+        "registrar:\n  backend: redis\n  redis:\n    url: \"redis://127.0.0.1:6379\"\n",
+    ))
+    .expect("config");
+    let redis = config.registrar.redis.expect("redis");
+    assert_eq!(redis.registrant_key_prefix, "siphon:registrant:");
+    assert!(!redis.registrant_key_prefix.starts_with(&redis.key_prefix));
+
+    let config = Config::from_str(&backend_yaml(
+        "registrar:\n  backend: redis\n  redis:\n    url: \"redis://127.0.0.1:6379\"\n    \
+         registrant_key_prefix: \"edge-a:registrant:\"\n",
+    ))
+    .expect("config");
+    assert_eq!(
+        config.registrar.redis.expect("redis").registrant_key_prefix,
+        "edge-a:registrant:"
+    );
+}
+
+/// The registrar builds its index by scanning `{key_prefix}*`: a registrant
+/// prefix under it (or one it sits under) would be read as bindings.
+#[test]
+fn registrar_redis_registrant_key_prefix_may_not_overlap_the_registrars() {
+    for prefix in ["siphon:reg:registrant:", "siphon:", ""] {
+        let result = Config::from_str(&backend_yaml(&format!(
+            "registrar:\n  backend: redis\n  redis:\n    url: \"redis://127.0.0.1:6379\"\n    \
+             registrant_key_prefix: \"{prefix}\"\n"
+        )));
+        assert!(result.is_err(), "{prefix:?} was accepted");
+    }
+}
+
+fn http_registrant_yaml(extra: &str) -> String {
+    backend_yaml(&format!(
+        "registrant:\n  backend: http\n  http:\n    url: \"https://controller.example/trunks\"\n{extra}"
+    ))
+}
+
+#[test]
+fn registrant_http_lookup_url_is_optional_and_read() {
+    let config = Config::from_str(&http_registrant_yaml("")).expect("config");
+    assert!(config
+        .registrant
+        .expect("registrant")
+        .http
+        .expect("http")
+        .lookup_url
+        .is_none());
+
+    let config = Config::from_str(&http_registrant_yaml(
+        "    lookup_url: \"https://controller.example/trunks?aor={aor}\"\n",
+    ))
+    .expect("config");
+    assert_eq!(
+        config
+            .registrant
+            .expect("registrant")
+            .http
+            .expect("http")
+            .lookup_url
+            .as_deref(),
+        Some("https://controller.example/trunks?aor={aor}")
+    );
+}
+
+#[test]
+fn registrant_http_lookup_url_without_the_aor_placeholder_is_refused() {
+    let error = Config::from_str(&http_registrant_yaml(
+        "    lookup_url: \"https://controller.example/trunk\"\n",
+    ))
+    .expect_err("a lookup that cannot name the trunk");
+    assert!(error.to_string().contains("{aor}"), "{error}");
+}
+
+#[test]
+fn registrant_database_lookup_query_is_optional_and_needs_its_parameter() {
+    let database = |extra: &str| {
+        backend_yaml(&format!(
+            "registrant:\n  backend: database\n  database:\n    url: \"postgresql://siphon@db.example/siphon\"\n{extra}"
+        ))
+    };
+    if !cfg!(feature = "postgres-backend") {
+        return;
+    }
+    let config = Config::from_str(&database("")).expect("config");
+    assert!(config
+        .registrant
+        .expect("registrant")
+        .database
+        .expect("database")
+        .lookup_query
+        .is_none());
+
+    let config = Config::from_str(&database(
+        "    lookup_query: \"SELECT aor, registrar, username, password FROM trunks WHERE aor = $1\"\n",
+    ))
+    .expect("config");
+    assert!(config
+        .registrant
+        .expect("registrant")
+        .database
+        .expect("database")
+        .lookup_query
+        .is_some());
+
+    let error = Config::from_str(&database(
+        "    lookup_query: \"SELECT aor, registrar, username FROM trunks\"\n",
+    ))
+    .expect_err("a lookup that cannot select a trunk");
+    assert!(error.to_string().contains("$1"), "{error}");
+}
+
+/// `base#webrtc-offer`, `-answer` and `-both` are the names a `webrtc: auto`
+/// profile resolves to, so a configured name with a `#` could shadow one. The
+/// character is reserved and the load names the profile.
+#[test]
+fn rejects_a_media_profile_name_containing_a_hash() {
+    for name in ["extension#webrtc-offer", "a#b", "#x"] {
+        let yaml = format!(
+            "listen:\n  udp:\n    - \"0.0.0.0:5060\"\ndomain:\n  local:\n    \
+             - \"example.com\"\nscript:\n  path: \"scripts/proxy_default.py\"\n\
+             media:\n{RTPENGINE_BACKEND}  profiles:\n    \"{name}\":\n      offer: {{}}\n      \
+             answer: {{}}\n"
+        );
+        let error = Config::from_str(&yaml).expect_err("`#` is reserved in a profile name");
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains('#'), "{message}");
+    }
 }

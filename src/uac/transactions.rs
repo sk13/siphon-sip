@@ -165,6 +165,7 @@ impl UacSender {
         }
 
         let outbound_message = OutboundMessage {
+            relayed: false,
             followups: None,
             connection_id,
             transport,

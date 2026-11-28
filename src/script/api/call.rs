@@ -481,7 +481,6 @@ impl PyCall {
         &self.transport_name
     }
 
-    /// Record the username verified by `auth.require_*_digest(call, …)`.
     /// Attach the inbound flow the A-leg INVITE arrived on. Called by the
     /// dispatcher, which builds it from the A-leg's `TransportInfo`.
     pub fn with_flow(mut self, flow: Option<super::registrar::PyFlow>) -> Self {
@@ -489,6 +488,12 @@ impl PyCall {
         self
     }
 
+    pub fn with_state(mut self, state: &str) -> Self {
+        self.state = state.to_string();
+        self
+    }
+
+    /// Record the username verified by `auth.require_*_digest(call, …)`.
     pub fn set_auth_user(&mut self, username: String) {
         self.auth_user = Some(username);
     }
@@ -658,11 +663,6 @@ impl PyCall {
             pyo3::exceptions::PyRuntimeError::new_err(format!("lock poisoned: {error}"))
         })?;
         Ok(guard.clone())
-    }
-
-    /// Update the call state (called by the B2BUA core).
-    pub fn set_state(&mut self, state: &str) {
-        self.state = state.to_string();
     }
 
     /// Get the per-call session timer override (if set by the script).
@@ -1925,7 +1925,7 @@ impl PyCall {
     /// (RFC 3261 §16.7).
     ///
     /// `strategy="sequential"` carries the same route set per carrier (as an
-    /// explicit next-hop plus a `Route` header), so serial failover across an
+    /// explicit next-hop plus the carrier's route set), so serial failover across an
     /// AoR's bindings reaches each binding's own proxy chain.
     #[pyo3(signature = (targets, strategy="parallel", timeout=30, max_duration=None, header_policy=None, copy=Vec::new(), strip=Vec::new(), translate=Vec::new(), send_socket=None, auth_passthrough=false, number_policy=None, format=None))]
     #[allow(clippy::too_many_arguments)]
@@ -1997,7 +1997,7 @@ impl PyCall {
                     };
                     if let Some(routing) = routing {
                         if let Some(route_set) = routing.route_set {
-                            route.headers.insert("Route".to_string(), route_set);
+                            route.route = crate::proxy::core::route_set_entries(&route_set);
                             route.next_hop = Some(routing.next_hop);
                         }
                     }
@@ -4285,10 +4285,8 @@ mod tests {
                         .as_deref()
                         .unwrap()
                         .contains("TOKEN-A@edge.example.com"));
-                    assert_eq!(
-                        routes[0].headers.get("Route").map(String::as_str),
-                        Some("<sip:TOKEN-A@edge.example.com;lr>")
-                    );
+                    assert_eq!(routes[0].route, ["<sip:TOKEN-A@edge.example.com;lr>"]);
+                    assert!(routes[0].headers.is_empty());
                     // A bare string keeps pure R-URI routing, exactly as before.
                     assert_eq!(routes[1].ruri.as_deref(), Some("sip:carol@10.0.0.4"));
                     assert!(routes[1].next_hop.is_none());
@@ -4525,16 +4523,16 @@ mod tests {
     #[test]
     fn call_state_transition() {
         let message = Arc::new(Mutex::new(make_invite()));
-        let mut call = PyCall::new(
+        let call = PyCall::new(
             "test-id".to_string(),
             message,
             "10.0.0.1".to_string(),
             "udp".to_string(),
         );
         assert_eq!(call.state, "calling");
-        call.set_state("ringing");
+        let call = call.with_state("ringing");
         assert_eq!(call.state, "ringing");
-        call.set_state("answered");
+        let call = call.with_state("answered");
         assert_eq!(call.state, "answered");
     }
 

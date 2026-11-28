@@ -29,6 +29,7 @@
 
 mod adoption;
 mod call;
+mod call_state;
 mod cancel_deferral;
 mod dial_branch;
 mod dialog_watch;
@@ -39,6 +40,7 @@ mod hunt;
 mod invite_retransmission;
 mod leg;
 mod leg_actor;
+mod local_offer;
 mod originate_anchor;
 mod originate_offer;
 mod originate_progress;
@@ -65,6 +67,7 @@ pub use hunt::*;
 pub use invite_retransmission::*;
 pub use leg::*;
 pub use leg_actor::*;
+pub use local_offer::{PendingLocalOffer, PendingRefreshAnswer};
 pub use originate_anchor::*;
 pub use originate_offer::*;
 pub use originate_progress::*;

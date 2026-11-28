@@ -32,12 +32,14 @@
 
 pub mod asn1;
 mod content;
+pub mod live_dialogs;
 pub mod pdu;
 pub mod session;
 pub mod siprec;
 pub mod target;
 pub mod x1;
 pub mod x2;
+mod x2_context;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -263,11 +265,18 @@ pub struct LiManager {
     /// Leg Call-ID to the session it belongs to, for every leg whose session
     /// is not keyed on its own Call-ID.
     aliases: Arc<DashMap<Arc<str>, Arc<str>>>,
+    /// How many remembered decisions name at least one warrant: the gate of
+    /// the outbound X2 tap, one relaxed load on every frame siphon sends.
+    /// See [`LiManager::any_warranted_session`].
+    warranted_sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// The sessions with media on each engine call siphon made under an id of
     /// its own minting, by that id.
     ///
     /// See [`LiManager::adopt_engine_call`].
     minted_engine_calls: Arc<DashMap<String, Vec<Arc<str>>>>,
+    /// The dialogs seen opening, so a warrant activated while one is up can
+    /// find it. See [`live_dialogs`].
+    live_dialogs: Arc<live_dialogs::LiveDialogs>,
 }
 
 impl LiManager {
@@ -298,7 +307,9 @@ impl LiManager {
             unanswered_x3_ends: Arc::default(),
             decisions: Arc::new(DashMap::new()),
             aliases: Arc::new(DashMap::new()),
+            warranted_sessions: Arc::default(),
             minted_engine_calls: Arc::new(DashMap::new()),
+            live_dialogs: Arc::default(),
         };
 
         let _ = manager.audit_sender.try_send(AuditEntry {
@@ -541,6 +552,22 @@ mod tests {
         mpsc::Receiver<AuditEntry>,
     ) {
         LiManager::new(test_config(), 100, ContentCapability::Available)
+    }
+
+    /// A manager with lawful intercept switched off.
+    pub(super) fn manager_disabled() -> (
+        LiManager,
+        mpsc::Receiver<IriEvent>,
+        mpsc::Receiver<AuditEntry>,
+    ) {
+        LiManager::new(
+            LawfulInterceptConfig {
+                enabled: false,
+                ..test_config()
+            },
+            100,
+            ContentCapability::Available,
+        )
     }
 
     pub(super) fn provision(

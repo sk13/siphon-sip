@@ -129,6 +129,24 @@ pub(crate) fn install_egress(manager: &RegistrantManager) {
     });
 }
 
+/// [`install_egress`] for a process on `local_addr` with `listen_addrs` and the
+/// given advertised addresses.
+pub(crate) fn install_egress_with(
+    manager: &RegistrantManager,
+    local_addr: &str,
+    listen_addrs: std::collections::HashMap<Transport, std::net::SocketAddr>,
+    advertised_addrs: std::collections::HashMap<Transport, String>,
+    advertised_address: Option<&str>,
+) {
+    manager.set_egress(super::RegistrantEgress {
+        local_addr: local_addr.parse().expect("an address"),
+        listen_addrs,
+        advertised_addrs,
+        advertised_address: advertised_address.map(str::to_string),
+        hep_sender: None,
+    });
+}
+
 /// The de-registrations `remove` queued.
 pub(crate) fn take_deregistrations(manager: &RegistrantManager) -> Vec<super::BuiltRegister> {
     manager.take_pending_deregistrations()
@@ -145,6 +163,12 @@ impl super::RegisterTransactions for Untracked {
         _message: &crate::transport::OutboundMessage,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    fn abandon(&self, _branch: &str) {}
+
+    fn transaction_lifetime(&self) -> Duration {
+        Duration::from_secs(37)
     }
 }
 
@@ -174,4 +198,14 @@ pub(crate) fn set_sqn(manager: &RegistrantManager, aor: &str, sqn: [u8; 6]) {
     if let Some(mut entry) = manager.entries.get_mut(aor) {
         entry.sqn_ms = sqn;
     }
+}
+
+/// The Call-ID of the live entry `aor`.
+pub(crate) fn call_id(manager: &RegistrantManager, aor: &str) -> Option<String> {
+    manager.entries.get(aor).map(|entry| entry.call_id.clone())
+}
+
+/// The Call-ID of `message`.
+pub(crate) fn call_id_of_message(message: &crate::sip::message::SipMessage) -> String {
+    message.headers.get("Call-ID").cloned().unwrap_or_default()
 }
