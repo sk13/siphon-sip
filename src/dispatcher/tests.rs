@@ -3717,6 +3717,29 @@ fn no_handler_in_dialog_request_for_an_implemented_method_is_481() {
 }
 
 #[test]
+fn no_handler_bye_without_a_to_tag_is_481() {
+    // RFC 3261 §15.1.2: a BYE that does not match an existing dialog gets
+    // 481, To-tag or not. A UAC that never saw a final response to its INVITE
+    // has no To-tag to put in its BYE; a 405 to it denies a method the
+    // response's own Allow lists.
+    for auto_options in [true, false] {
+        let response = build_no_handler_response(
+            &request_for("BYE"),
+            "BYE",
+            auto_options,
+            None,
+            "sbc.example.org",
+            5060,
+            Transport::Udp,
+            crate::sip::SUPPORTED_METHODS,
+        )
+        .expect("a 481 is never dropped");
+        assert_eq!(response.status_code(), Some(481));
+        assert!(!response.headers.has("Allow"), "Allow belongs to a 405");
+    }
+}
+
+#[test]
 fn no_handler_in_dialog_request_for_an_unimplemented_method_is_405() {
     // Method inspection comes before dialog matching (RFC 3261 §8.2.1), and
     // the token is case-sensitive (§7.1): `Bye` is not BYE.
@@ -4786,6 +4809,25 @@ fn build_self_identity_skips_wildcard_binds_but_keeps_the_fallbacks() {
         identity.matches("127.0.0.1", Some(5060)),
         "loopback fallback must identify us: {:?}",
         identity.entries(),
+    );
+}
+
+/// A comma inside a quoted display name or header parameter (RFC 3261 §25.1
+/// quoted-string) does not end the route entry.
+#[test]
+fn flatten_record_route_headers_keeps_a_quoted_comma_in_its_entry() {
+    let headers = vec![concat!(
+        "\"Edge, west\" <sip:192.0.2.1;lr>;note=\"a, b\", ",
+        "<sip:192.0.2.2;lr>"
+    )
+    .to_string()];
+    let routes = flatten_record_route_headers(&headers);
+    assert_eq!(
+        routes,
+        vec![
+            "\"Edge, west\" <sip:192.0.2.1;lr>;note=\"a, b\"".to_string(),
+            "<sip:192.0.2.2;lr>".to_string(),
+        ]
     );
 }
 
@@ -6240,6 +6282,108 @@ async fn resolve_candidates_inner_uses_gateway_cache_without_dns() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn resolve_candidates_inner_sends_a_proxied_gateway_to_its_proxy_without_dns() {
+    use crate::gateway::{Algorithm, Destination, DispatcherGroup, DispatcherManager};
+    let resolver = test_resolver();
+    // `.invalid` never resolves: a result proves the URI was not looked up.
+    let proxy = crate::config::OutboundProxy::parse(
+        "proxy",
+        "sip:127.0.0.1:5090;transport=tcp",
+        Transport::Udp,
+    )
+    .unwrap();
+    let destination = Destination::new(
+        "sip:carrier.invalid:5060".to_string(),
+        "127.0.0.1:5090".parse().unwrap(),
+        Transport::Udp,
+        1,
+        1,
+    )
+    .with_proxy(proxy);
+    let manager = DispatcherManager::new();
+    manager.add_group(DispatcherGroup::new(
+        "carriers".to_string(),
+        Algorithm::Weighted,
+        vec![destination],
+    ));
+
+    // The gateway resolver appends the destination's own transport to the URI;
+    // the proxy's still decides the hop.
+    for uri in [
+        "sip:carrier.invalid:5060",
+        "sip:+15550100@carrier.invalid:5060;transport=udp",
+    ] {
+        let candidates = resolve_candidates_inner(uri, &resolver, Some(&manager));
+        assert_eq!(candidates.len(), 1, "{uri}");
+        assert_eq!(candidates[0].address, "127.0.0.1:5090".parse().unwrap());
+        assert_eq!(candidates[0].transport, Some(Transport::Tcp));
+        assert_eq!(candidates[0].server_name.as_deref(), Some("127.0.0.1"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_candidates_inner_returns_every_sbc_of_a_carrier_healthy_first() {
+    use crate::gateway::{Algorithm, Destination, DispatcherGroup, DispatcherManager};
+    let resolver = test_resolver();
+    let sbc = |address: &str| {
+        let proxy =
+            crate::config::OutboundProxy::parse("proxy", &format!("sip:{address}"), Transport::Udp)
+                .unwrap();
+        Destination::new(
+            "sip:carrier.invalid:5060".to_string(),
+            address.parse().unwrap(),
+            Transport::Udp,
+            1,
+            1,
+        )
+        .with_proxy(proxy)
+    };
+    let down = sbc("127.0.0.1:5090");
+    down.mark_down();
+    let manager = DispatcherManager::new();
+    manager.add_group(DispatcherGroup::new(
+        "carriers".to_string(),
+        Algorithm::Weighted,
+        vec![down, sbc("127.0.0.2:5091")],
+    ));
+    let candidates =
+        resolve_candidates_inner("sip:carrier.invalid:5060", &resolver, Some(&manager));
+    let addresses: Vec<SocketAddr> = candidates.iter().map(|target| target.address).collect();
+    assert_eq!(
+        addresses,
+        vec![
+            "127.0.0.2:5091".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:5090".parse::<SocketAddr>().unwrap()
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_next_hop_of_a_proxy_uri_resolves_with_its_transport_and_tls_name() {
+    let resolver = test_resolver();
+    // What `dest.next_hop` hands `call.dial(next_hop=...)`.
+    let proxy = crate::config::OutboundProxy::parse("proxy", "sips:127.0.0.1:5071", Transport::Udp)
+        .unwrap();
+    let candidates = resolve_candidates_inner(&proxy.to_uri(), &resolver, None);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].address, "127.0.0.1:5071".parse().unwrap());
+    assert_eq!(candidates[0].transport, Some(Transport::Tls));
+    assert_eq!(candidates[0].server_name.as_deref(), Some("127.0.0.1"));
+
+    let tcp = crate::config::OutboundProxy::parse(
+        "proxy",
+        "sip:localhost:5090;transport=tcp",
+        Transport::Udp,
+    )
+    .unwrap();
+    let candidates = resolve_candidates_inner(&tcp.to_uri(), &resolver, None);
+    assert!(!candidates.is_empty());
+    assert!(candidates.iter().all(|target| target.address.port() == 5090
+        && target.transport == Some(Transport::Tcp)
+        && target.server_name.as_deref() == Some("localhost")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resolve_candidates_inner_falls_through_when_host_not_a_gateway() {
     use crate::gateway::{Algorithm, Destination, DispatcherGroup, DispatcherManager};
     let resolver = test_resolver();
@@ -6864,7 +7008,7 @@ fn b_leg_invite_sample() -> SipMessage {
 #[test]
 fn cancel_preserves_invite_via_branch() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     let via = cancel.headers.via().unwrap();
     assert!(
         via.contains("branch=z9hG4bK-bleg-INVITE-BRANCH"),
@@ -6875,7 +7019,7 @@ fn cancel_preserves_invite_via_branch() {
 #[test]
 fn cancel_preserves_invite_cseq_number() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     let cseq = cancel.headers.cseq().unwrap();
     assert_eq!(
         cseq, "1 CANCEL",
@@ -6886,7 +7030,7 @@ fn cancel_preserves_invite_cseq_number() {
 #[test]
 fn cancel_keeps_from_to_callid_verbatim() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     assert_eq!(
         cancel.headers.from().unwrap(),
         "<sip:+12025550123@siphon.example.com>;tag=b2bua-from-tag-XYZ",
@@ -6898,7 +7042,7 @@ fn cancel_keeps_from_to_callid_verbatim() {
 #[test]
 fn cancel_request_line_method_is_cancel_with_invite_ruri() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     match &cancel.start_line {
         StartLine::Request(rl) => {
             assert_eq!(rl.method, Method::Cancel);
@@ -6912,7 +7056,7 @@ fn cancel_request_line_method_is_cancel_with_invite_ruri() {
 #[test]
 fn cancel_strips_body_and_body_bearing_headers() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     assert!(cancel.body.is_empty(), "CANCEL must carry no body");
     assert_eq!(cancel.headers.content_length(), Some(0));
     assert!(
@@ -6937,7 +7081,7 @@ fn cancel_strips_body_and_body_bearing_headers() {
 #[test]
 fn cancel_keeps_route_set() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     assert_eq!(
         cancel.headers.get("Route").map(String::as_str),
         Some("<sip:icscf.example.com:5060;lr>"),
@@ -6948,7 +7092,7 @@ fn cancel_keeps_route_set() {
 #[test]
 fn cancel_keeps_max_forwards() {
     let invite = b_leg_invite_sample();
-    let cancel = build_cancel_from_invite(&invite).unwrap();
+    let cancel = build_cancel_from_invite(&invite, &[]).unwrap();
     assert_eq!(cancel.headers.max_forwards(), Some(70));
 }
 
@@ -6956,7 +7100,7 @@ fn cancel_keeps_max_forwards() {
 fn cancel_returns_none_for_response_input() {
     // Defensive: build_cancel_from_invite must reject responses.
     let response = build_response(&b_leg_invite_sample(), 100, "Trying", None, &[]);
-    assert!(build_cancel_from_invite(&response).is_none());
+    assert!(build_cancel_from_invite(&response, &[]).is_none());
 }
 
 // --- 2xx-after-CANCEL glare: ACK builder (RFC 3261 §13.2.2.4) ---
@@ -7581,7 +7725,7 @@ fn stamp_sdp_origin_owns_session_id_and_version() {
         "v=0\r\no=alice 111 222 IN IP4 10.0.0.1\r\ns=call\r\nt=0 0\r\nm=audio 8000 RTP/AVP 0\r\n";
     let mut body = sdp.as_bytes().to_vec();
     // addr=None → nettype/addrtype/address preserved, only username+ids owned.
-    stamp_sdp_origin(&mut body, "SIPhon", 9999, 7, None);
+    stamp_sdp_origin(&mut body, "SIPhon", &siphon_origin(9999, 7), None);
     let result = std::str::from_utf8(&body).unwrap();
     assert!(
         result.contains("o=SIPhon 9999 7 IN IP4 10.0.0.1\r\n"),
@@ -7596,7 +7740,12 @@ fn stamp_sdp_origin_owns_session_id_and_version() {
 fn stamp_sdp_origin_rewrites_address_when_given() {
     let sdp = "v=0\r\no=carol 5 6 IN IP4 198.51.100.9\r\ns=-\r\nt=0 0\r\n";
     let mut body = sdp.as_bytes().to_vec();
-    stamp_sdp_origin(&mut body, "SIPhon", 42, 1, Some("203.0.113.7"));
+    stamp_sdp_origin(
+        &mut body,
+        "SIPhon",
+        &siphon_origin(42, 1),
+        Some("203.0.113.7"),
+    );
     let result = std::str::from_utf8(&body).unwrap();
     assert!(
         result.contains("o=SIPhon 42 1 IN IP4 203.0.113.7\r\n"),
@@ -7636,7 +7785,12 @@ fn stamp_sdp_origin_rewrites_ipv6_address_and_addrtype() {
     // v6 substitute (bracketed via_host()) -> unbracketed address + IP6.
     let sdp = "v=0\r\no=carol 5 6 IN IP4 198.51.100.9\r\ns=-\r\nt=0 0\r\n";
     let mut body = sdp.as_bytes().to_vec();
-    stamp_sdp_origin(&mut body, "SIPhon", 42, 1, Some("[2001:db8::7]"));
+    stamp_sdp_origin(
+        &mut body,
+        "SIPhon",
+        &siphon_origin(42, 1),
+        Some("[2001:db8::7]"),
+    );
     let result = std::str::from_utf8(&body).unwrap();
     assert!(
         result.contains("o=SIPhon 42 1 IN IP6 2001:db8::7\r\n"),
@@ -7659,12 +7813,12 @@ fn stamp_sdp_origin_rewrites_ipv6_address_and_addrtype() {
 fn stamp_sdp_origin_monotonic_across_reemits() {
     let first = "v=0\r\no=bob 1 1 IN IP4 10.0.0.2\r\ns=-\r\nt=0 0\r\nm=audio 9000 RTP/AVP 0\r\n";
     let mut a = first.as_bytes().to_vec();
-    stamp_sdp_origin(&mut a, "SIPhon", 5000, 0, None);
+    stamp_sdp_origin(&mut a, "SIPhon", &siphon_origin(5000, 0), None);
     // A later re-anchor carries a *different* party's SDP but siphon's same
     // session-id with an incremented version.
     let second = "v=0\r\no=carol 7 7 IN IP4 10.0.0.9\r\ns=-\r\nt=0 0\r\nm=audio 9100 RTP/AVP 0\r\n";
     let mut b = second.as_bytes().to_vec();
-    stamp_sdp_origin(&mut b, "SIPhon", 5000, 1, None);
+    stamp_sdp_origin(&mut b, "SIPhon", &siphon_origin(5000, 1), None);
     let ra = std::str::from_utf8(&a).unwrap();
     let rb = std::str::from_utf8(&b).unwrap();
     assert!(
@@ -7682,7 +7836,7 @@ fn stamp_sdp_origin_leaves_malformed_o_line_untouched() {
     // Fewer than the RFC-mandated six fields → left alone (defensive).
     let sdp = "v=0\r\no=broken 1 2\r\ns=-\r\nt=0 0\r\n";
     let mut body = sdp.as_bytes().to_vec();
-    stamp_sdp_origin(&mut body, "SIPhon", 1, 2, None);
+    stamp_sdp_origin(&mut body, "SIPhon", &siphon_origin(1, 2), None);
     let result = std::str::from_utf8(&body).unwrap();
     assert!(result.contains("o=broken 1 2\r\n"), "got: {result}");
 }
@@ -7690,7 +7844,7 @@ fn stamp_sdp_origin_leaves_malformed_o_line_untouched() {
 #[test]
 fn stamp_sdp_origin_no_op_on_empty_body() {
     let mut body = Vec::new();
-    stamp_sdp_origin(&mut body, "SIPhon", 1, 1, None);
+    stamp_sdp_origin(&mut body, "SIPhon", &siphon_origin(1, 1), None);
     assert!(body.is_empty());
 }
 
@@ -9069,4 +9223,13 @@ fn ack_for_a_branch_routed_by_resolution_does_not_ride_a_flow() {
     // members, IMS route-set divergence).
     let ack = flow_ack(FLOW_CONTACT, None);
     assert!(!ack_rides_branch_flow(&ack, &flow_pinned_branch(None)));
+}
+
+/// siphon's own `o=` identity at `session_id` / `version`.
+fn siphon_origin(session_id: u64, version: u64) -> crate::b2bua::actor::SdpOrigin {
+    crate::b2bua::actor::SdpOrigin {
+        username: None,
+        session_id,
+        version,
+    }
 }

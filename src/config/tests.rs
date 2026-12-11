@@ -5429,6 +5429,7 @@ fn gateway_dest(uri: &str, transport: Option<&str>) -> GatewayDestConfig {
         uri: uri.to_string(),
         address: None,
         transport: transport.map(|s| s.to_string()),
+        proxy: None,
         weight: 1,
         priority: 1,
         attrs: Default::default(),
@@ -7115,4 +7116,133 @@ fn rejects_a_media_profile_name_containing_a_hash() {
         assert!(message.contains(name), "{message}");
         assert!(message.contains('#'), "{message}");
     }
+}
+
+fn siprec_only_lawful_intercept(srs_uri: &str, transport: &str) -> String {
+    format!(
+        concat!(
+            "listen:\n",
+            "  udp:\n",
+            "    - \"0.0.0.0:5060\"\n",
+            "domain:\n",
+            "  local:\n",
+            "    - \"example.com\"\n",
+            "script:\n",
+            "  path: \"scripts/proxy_default.py\"\n",
+            "lawful_intercept:\n",
+            "  enabled: true\n",
+            "  siprec:\n",
+            "    srs_uri: \"{srs_uri}\"\n",
+            "    transport: {transport}\n",
+        ),
+        srs_uri = srs_uri,
+        transport = transport,
+    )
+}
+
+/// An SRS named by host is a usable SRS; its transport comes from the config.
+#[test]
+fn a_siprec_srs_named_by_host_loads() {
+    let config = Config::from_str(&siprec_only_lawful_intercept(
+        "sip:srs@recorder.example.com",
+        "tcp",
+    ))
+    .unwrap();
+    let siprec = config.lawful_intercept.unwrap().siprec.unwrap();
+    let target = siprec.target().unwrap();
+    assert_eq!(target.host, "recorder.example.com");
+    assert_eq!(target.transport, crate::transport::Transport::Tcp);
+}
+
+/// An srs_uri that is no SIP URI is refused at load, not at the first call.
+#[test]
+fn an_unusable_siprec_srs_uri_is_refused_at_load() {
+    let error = Config::from_str(&siprec_only_lawful_intercept("not a uri", "tcp"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("lawful_intercept.siprec"), "{error}");
+}
+
+/// So is a SIPREC transport siphon cannot send a recording over.
+#[test]
+fn an_unknown_siprec_transport_is_refused_at_load() {
+    let error = Config::from_str(&siprec_only_lawful_intercept(
+        "sip:srs@recorder.example.com",
+        "carrier-pigeon",
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("carrier-pigeon"), "{error}");
+}
+
+// --- outbound `proxy` on registrant entries and gateway destinations ---
+
+#[test]
+fn a_registrant_entry_proxy_is_parsed_and_defaults_to_none() {
+    let config: RegistrantYamlConfig = serde_saphyr::from_str(concat!(
+        "entries:\n",
+        "  - aor: \"sip:alice@example.com\"\n",
+        "    registrar: \"sip:registrar.invalid\"\n",
+        "    user: alice\n",
+        "    transport: tcp\n",
+        "    proxy: \"sip:sbc.example.com:5070\"\n",
+        "  - aor: \"sip:bob@example.com\"\n",
+        "    registrar: \"sip:192.0.2.1\"\n",
+        "    user: bob\n",
+    ))
+    .expect("registrant block");
+    let proxy = config.entries[0]
+        .outbound_proxy("proxy")
+        .expect("valid")
+        .expect("set");
+    assert_eq!(proxy.host_port(), "sbc.example.com:5070");
+    // The URI names no transport, so the entry's applies.
+    assert_eq!(proxy.transport, crate::transport::Transport::Tcp);
+    assert_eq!(config.entries[1].outbound_proxy("proxy"), Ok(None));
+}
+
+#[test]
+fn a_registrant_entry_with_a_bad_proxy_is_refused_at_load() {
+    let yaml = concat!(
+        "registrant:\n",
+        "  entries:\n",
+        "    - aor: \"sip:alice@example.com\"\n",
+        "      registrar: \"sip:registrar.invalid\"\n",
+        "      user: alice\n",
+        "      proxy: \"sbc.example.com\"\n",
+    );
+    let error = base_yaml(yaml).expect_err("a proxy that is not a SIP URI is refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("registrant.entries[sip:alice@example.com].proxy"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_gateway_destination_proxy_is_parsed_and_a_bad_one_refused_at_load() {
+    let mut dest = gateway_dest("sip:carrier.invalid", None);
+    assert_eq!(dest.outbound_proxy("proxy"), Ok(None));
+    dest.proxy = Some("sips:sbc.example.com".to_string());
+    let proxy = dest.outbound_proxy("proxy").expect("valid").expect("set");
+    assert_eq!(proxy.transport, crate::transport::Transport::Tls);
+    assert_eq!(proxy.port, 5061);
+    dest.proxy = Some("sip:sbc.example.com;transport=sctp".to_string());
+    assert!(dest.outbound_proxy("proxy").is_err());
+
+    let yaml = concat!(
+        "gateway:\n",
+        "  groups:\n",
+        "    - name: carriers\n",
+        "      destinations:\n",
+        "        - uri: \"sip:carrier.invalid\"\n",
+        "          proxy: \"not a uri\"\n",
+    );
+    let error = base_yaml(yaml).expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("destinations[sip:carrier.invalid].proxy"),
+        "{error}"
+    );
 }

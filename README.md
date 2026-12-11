@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="SIPhon" width="600">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/header/siphon-sip-reversed.svg">
+    <img src="assets/header/siphon-sip.svg" alt="SIPhon /sip" width="800">
+  </picture>
 </p>
 
 <p align="center">
@@ -139,7 +142,7 @@ The container image, the `.deb`, the `.rpm` and the release tarball **carry thei
 ### Option 1: cargo install (from crates.io)
 
 ```bash
-# Requires Rust 1.89+ and Python 3.12+ development headers
+# Requires Rust 1.91+ and Python 3.12+ development headers
 cargo install siphon-sip
 
 # Or with optional backends

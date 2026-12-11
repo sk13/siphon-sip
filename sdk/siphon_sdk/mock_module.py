@@ -34,6 +34,32 @@ from siphon_sdk.http import MockHttp
 from siphon_sdk.ws_split import _WsSplitMixin
 
 
+_AOR_UNRESERVED = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()"
+)
+
+
+def _unescape_aor_user(user: str) -> str:
+    """Decode ``%HH`` escapes of unreserved characters (RFC 3261 §19.1.4, §25.1).
+
+    Mirrors ``push_unescaped_user`` on the Rust side: other well-formed escapes
+    stay escaped with uppercase hex, a malformed ``%`` is copied as written.
+    """
+    out = []
+    index = 0
+    while index < len(user):
+        if user[index] == "%" and index + 2 < len(user):
+            pair = user[index + 1:index + 3]
+            if all(c in "0123456789abcdefABCDEF" for c in pair):
+                decoded = chr(int(pair, 16))
+                out.append(decoded if decoded in _AOR_UNRESERVED else "%" + pair.upper())
+                index += 3
+                continue
+        out.append(user[index])
+        index += 1
+    return "".join(out)
+
+
 def _strip_nameaddr(value: str) -> str:
     """Reduce a name-addr header value to its bare URI.
 
@@ -50,6 +76,73 @@ def _strip_nameaddr(value: str) -> str:
 # ---------------------------------------------------------------------------
 # Handler registry
 # ---------------------------------------------------------------------------
+
+
+def _proxy_next_hop(proxy: Optional[str], fallback_transport: Optional[str]) -> Optional[str]:
+    """A destination's ``next_hop``: its proxy with the transport spelled out."""
+    if proxy is None:
+        return None
+    match = re.fullmatch(r"(sips?):([^;]+)((?:;.*)?)", proxy)
+    scheme, hostport, params = match.group(1), match.group(2), match.group(3)
+    named = re.search(r";transport=([A-Za-z]+)", params)
+    transport = (
+        "tls" if scheme.lower() == "sips"
+        else named.group(1).lower() if named
+        else (fallback_transport or "udp").lower()
+    )
+    if ":" not in hostport.rsplit("]", 1)[-1]:
+        hostport += ":5061" if transport == "tls" else ":5060"
+    return f"sip:{hostport};transport={transport}"
+
+
+def _check_contact_user(field: str, user: Optional[str]) -> Optional[str]:
+    """Validate a registrant ``contact_user`` as siphon does and return it trimmed.
+
+    An RFC 3261 user part (unreserved, ``%HH`` escapes and ``&=+$,;?/``), so a
+    number such as ``"+15550100100"`` passes and ``"a@b"`` does not. ``None``
+    or an empty string is no override. Raises ``ValueError`` otherwise.
+    """
+    if user is None or not user.strip():
+        return None
+    value = user.strip()
+    if re.fullmatch(r"(?:[A-Za-z0-9\-_.!~*'()&=+$,;?/]|%[0-9A-Fa-f]{2})+", value) is None:
+        raise ValueError(f"{field}: {value!r} is not a SIP user part (RFC 3261 25.1)")
+    return value
+
+
+def _check_outbound_proxy(field: str, proxy: Optional[str]) -> Optional[str]:
+    """Validate an outbound ``proxy`` as siphon does and return it trimmed.
+
+    A SIP URI ``sip:host[:port][;transport=udp|tcp|tls]`` (``sips:`` is TLS).
+    ``None`` or an empty string is no proxy. Raises ``ValueError`` for anything
+    else: another scheme, a user part, a transport siphon cannot dial, or a
+    ``sips:`` URI naming a plaintext transport.
+    """
+    if proxy is None or not proxy.strip():
+        return None
+    value = proxy.strip()
+    match = re.fullmatch(
+        r"(sips?):(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.\-]+)(?::(?P<port>\d{1,5}))?"
+        r"(?P<params>(?:;[A-Za-z0-9\-]+(?:=[^;\s]*)?)*)",
+        value,
+    )
+    if match is None:
+        raise ValueError(
+            f"{field}: {value!r} must be a sip: or sips: URI such as "
+            "'sip:sbc.example.com:5060;transport=tcp' (no user part)"
+        )
+    transport = None
+    for param in match.group("params").split(";"):
+        if param.lower().startswith("transport="):
+            transport = param.split("=", 1)[1].lower()
+    if transport is not None and transport not in ("udp", "tcp", "tls"):
+        raise ValueError(
+            f"{field}: {transport!r} is not a transport siphon can dial, "
+            "use 'udp', 'tcp' or 'tls'"
+        )
+    if value.lower().startswith("sips:") and transport not in (None, "tls"):
+        raise ValueError(f"{field}: a sips: URI is TLS but names transport {transport}")
+    return value
 
 class _HandlerRegistry:
     """Stores decorated handler functions, mirroring ``_siphon_registry``."""
@@ -3441,20 +3534,31 @@ class MockRegistrar:
 
     @staticmethod
     def _normalize_aor(uri: str) -> str:
-        """Mirror of ``crate::registrar::normalize_aor``.
+        """Mirror of ``crate::registrar::normalize_aor`` (RFC 3261 §10.3 step 5).
 
-        Strip angle brackets, prepend ``sip:`` if no scheme, drop URI
-        parameters / headers and the default port.
+        Strip angle brackets, prepend ``sip:`` if no scheme, drop the URI
+        parameters / headers that follow the host, lowercase scheme and host,
+        decode escapes of unreserved characters in the user part (reserved
+        ones stay escaped, hex uppercased) and drop the scheme's own default
+        port (``:5060`` on ``sip:``, ``:5061`` on ``sips:``). Any other port is
+        kept, even the other scheme's default.
         """
         s = str(uri).strip().lstrip("<").rstrip(">")
-        if not (s.startswith("sip:") or s.startswith("sips:")):
-            s = f"sip:{s}"
-        s = s.split(";", 1)[0].split("?", 1)[0]
-        if s.startswith("sips:") and s.endswith(":5061"):
-            s = s[:-5]
-        elif s.startswith("sip:") and s.endswith(":5060"):
-            s = s[:-5]
-        return s
+        lowered = s.lower()
+        if lowered.startswith("sips:"):
+            scheme, rest = "sips:", s[5:]
+        elif lowered.startswith("sip:"):
+            scheme, rest = "sip:", s[4:]
+        else:
+            scheme, rest = "sip:", s
+        user, at, host = rest.rpartition("@")
+        host = host.split(";", 1)[0].split("?", 1)[0].lower()
+        default_port = ":5061" if scheme == "sips:" else ":5060"
+        if host.endswith(default_port):
+            host = host[: -len(default_port)]
+        if not at:
+            return f"{scheme}{host}"
+        return f"{scheme}{_unescape_aor_user(user)}@{host}"
 
     def _resolve_alias(self, aor: str) -> str:
         return self._aliases.get(aor, aor)
@@ -3536,6 +3640,10 @@ class MockRegistrar:
           when none is held).  503 rather than 403: a UA takes a 403 to its
           REGISTER as a bad credential and would only re-authenticate.
         - An AoR that is not a safe storage key: ``404 Not Found``.
+        - A Contact entry that cannot be parsed: ``400 Bad Request``
+          (RFC 3261 §10.3 step 6).  A quoted parameter value may hold commas
+          and semicolons, as in several ICSIs in one ``+g.3gpp.icsi-ref``
+          (RFC 3840 §9); that is one entry, not several.
 
         A refused REGISTER stores nothing: none of its Contacts, and with
         ``force=True`` the existing bindings stay.  No ``@registrar.on_change``
@@ -3607,6 +3715,13 @@ class MockRegistrar:
                 request.reply(200, "OK")
             self._fire_on_change(aor, "deregistered", exchange=self._exchange_of(request))
             return True
+
+        # A Contact entry the registrar cannot parse: 400, nothing changes
+        # (RFC 3261 §10.3 step 6, §21.4.1), never a 200 that binds nothing.
+        if any(_parse_contact(entry) is None for entry in entries):
+            if hasattr(request, "reply"):
+                request.reply(400, "Bad Request")
+            return False
 
         updates = self._contact_updates(request, contact_values)
         staged: list[Contact] = []
@@ -4043,11 +4158,10 @@ class MockRegistrar:
             has that contact.
         """
         def device(text: str) -> str:
-            # RFC 3261 §19.1.4: the host compares case-insensitively, the
-            # user does not.
-            normalized = self._normalize_aor(text)
-            user, at, host = normalized.rpartition("@")
-            return f"{user}{at}{host.lower()}" if at else normalized.lower()
+            # Mirrors `same_contact` in src/registrar/mod.rs: scheme, user and
+            # host (case-insensitively) and port, a missing port equal to the
+            # scheme's default. The AoR key folds exactly those.
+            return self._normalize_aor(text)
 
         target = device(str(uri))
         matches = [
@@ -4381,9 +4495,24 @@ class MockRegistrar:
     def save_pending(self, request: Any) -> None:
         """Save contacts in pending state (IMS: awaiting SAR confirmation).
 
+        Every Contact is parsed before any is stored; one that cannot be
+        parsed stores nothing and raises ``ValueError``.
+
         Args:
             request: The REGISTER request to extract contacts from.
+
+        Raises:
+            ValueError: A Contact entry cannot be parsed.
         """
+        entries = [
+            entry.strip()
+            for value in _header_values(request, "Contact")
+            for entry in _split_outside_quotes(value, ",")
+            if entry.strip()
+        ]
+        for entry in entries:
+            if entry != "*" and _parse_contact(entry) is None:
+                raise ValueError(f"save_pending: unparsable Contact {entry!r}")
         self.save(request)
 
     def confirm_pending(self, uri: Union[str, SipUri]) -> None:
@@ -8976,6 +9105,8 @@ class MockDestination:
         weight: Weight for load balancing.
         priority: Priority tier (lower = higher priority).
         attrs: User-defined attributes dict.
+        next_hop: The destination's outbound proxy as a URI with its transport
+            (``"sip:127.0.0.1:5090;transport=tcp"``), or ``None`` without one.
 
     Example::
 
@@ -8983,6 +9114,11 @@ class MockDestination:
         if gw:
             request.relay(gw.uri)
             print(gw.attrs.get("region"))
+
+    With a ``proxy``, several destinations can share one ``uri`` (one carrier
+    behind two SBCs). To send to exactly the one selected, pin its edge host::
+
+        call.dial(gw.uri, next_hop=gw.next_hop)
     """
 
     def __init__(
@@ -8993,8 +9129,10 @@ class MockDestination:
         weight: int = 1,
         priority: int = 1,
         attrs: Optional[dict[str, str]] = None,
+        next_hop: Optional[str] = None,
     ) -> None:
         self.uri = uri
+        self.next_hop = next_hop
         self.address = address or uri
         self.healthy = healthy
         self.weight = weight
@@ -9305,8 +9443,12 @@ class MockGateway:
         Args:
             name: Group name.
             destinations: List of dicts with keys:
-                ``uri`` (required), ``address``, ``weight``, ``priority``,
-                ``transport``, ``attrs``.  ``transport`` is ``"udp"`` (default),
+                ``uri`` (required), ``address``, ``proxy``, ``weight``,
+                ``priority``, ``transport``, ``attrs``.  ``proxy`` is a SIP URI
+                (``sip:host[:port][;transport=udp|tcp|tls]``, ``sips:`` is TLS)
+                requests to the destination are sent to instead of the host of
+                ``uri``, which stays the Request-URI and is never resolved; it
+                wins over ``address``.  ``transport`` is ``"udp"`` (default),
                 ``"tcp"`` or ``"tls"``, case-insensitive; anything else raises
                 ``ValueError`` because siphon dials no outbound SCTP association
                 and no WebSocket.
@@ -9335,9 +9477,14 @@ class MockGateway:
                     f"{transport!r} is not a transport siphon can dial — use "
                     "'udp', 'tcp' or 'tls'"
                 )
+            proxy = _check_outbound_proxy(
+                f"gateway.add_group({name!r}) destination {d['uri']!r} proxy",
+                d.get("proxy"),
+            )
             dests.append(MockDestination(
                 uri=d["uri"],
-                address=d.get("address", d["uri"]),
+                address=proxy or d.get("address", d["uri"]),
+                next_hop=_proxy_next_hop(proxy, transport),
                 healthy=True,
                 weight=d.get("weight", 1),
                 priority=d.get("priority", 1),
@@ -9857,7 +10004,9 @@ class MockRegistration:
             register_headers: Optional[dict[str, str]] = None,
             local_addr: Optional[str] = None,
             require_local_addr: bool = False,
-            refresh_window: Optional[tuple[float, float]] = None) -> None:
+            refresh_window: Optional[tuple[float, float]] = None,
+            proxy: Optional[str] = None,
+            contact_user: Optional[str] = None) -> None:
         """Add a new outbound registration (re-adding an AoR replaces it).
 
         Args:
@@ -9953,6 +10102,21 @@ class MockRegistration:
                 to refresh within, drawn per refresh, with
                 ``0 < low <= high < 1``. Must be a tuple. None: the
                 registrant default (half the grant).
+            proxy: Outbound proxy, a SIP URI
+                ``sip:host[:port][;transport=udp|tcp|tls]`` (``sips:`` is
+                TLS). Every request of the entry (REGISTER, refresh, the
+                answer to a challenge, de-REGISTER) is sent to it instead of
+                the registrar's host; the Request-URI stays `registrar` and
+                To/From stay `aor`. The registrar is never resolved, so it may
+                be a domain with no DNS record. The URI's transport wins over
+                `transport`; with none in the URI, `transport` applies. None
+                or ``""``: requests go to `registrar`.
+            contact_user: User part of the Contact siphon generates, in place
+                of `user` (e.g. the trunk's number, ``"+15550100100"``), for a
+                provider that routes inbound calls by the Contact user. The
+                address, transport and node token stay generated. Must be an
+                RFC 3261 user part (no ``@``); None or ``""``: `user`. Ignored
+                when `contact` is given (`contact` is used as is).
 
         Raises:
             ValueError: when `ipsec_offer` is empty, names an unknown alg or
@@ -10050,6 +10214,8 @@ class MockRegistration:
                 raise ValueError("ipsec=True requires ue_port_s")
         address = None if local_addr is None else self._parse_ip(local_addr, "local_addr")
         window = None if refresh_window is None else self._check_refresh_window(refresh_window)
+        proxy = _check_outbound_proxy("registration.add(proxy=)", proxy)
+        contact_user = _check_contact_user("registration.add(contact_user=)", contact_user)
         normalized_transport = (transport or "udp").lower()
         if address is not None and normalized_transport not in ("udp", "tcp"):
             raise ValueError(self._transport_error(aor, normalized_transport))
@@ -10087,6 +10253,8 @@ class MockRegistration:
             "local_addr": address,
             "require_local_addr": requires_address,
             "refresh_window": window,
+            "proxy": proxy,
+            "contact_user": contact_user,
             "state": "awaiting_address" if awaiting else "registered",
             "expires_in": 0 if awaiting else (interval or 3600),
             "failure_count": 0,
@@ -14301,6 +14469,9 @@ class MockSbi:
         self._bsf_error: bool = False
         #: when True, delete_session fails (returns False, keeps the session).
         self._delete_failure: bool = False
+        #: every ``pcscf_restoration`` call, as a dict of its arguments.
+        self.pcscf_restorations: list[dict] = []
+        self._pcscf_restoration_outcome: Union[str, type, BaseException] = "requested"
         #: stands in for ``sbi.notif_uri`` in siphon.yaml: the callback base a
         #: create sends when the script passes no ``notif_uri``.
         self._notif_uri: Optional[str] = None
@@ -14508,6 +14679,43 @@ class MockSbi:
             }
 
         return _create()
+
+    def set_pcscf_restoration_outcome(self, outcome: Union[str, type, BaseException]) -> None:
+        """Test helper: what ``pcscf_restoration`` answers next and after:
+        ``"requested"`` (the default), ``"no_session"``, or an exception (class
+        or instance) to raise, as siphon raises ``RuntimeError`` for any other
+        answer of the PCF."""
+        self._pcscf_restoration_outcome = outcome
+
+    async def pcscf_restoration(self, ue_ipv4: Optional[str] = None,
+                                ue_ipv6: Optional[str] = None,
+                                dnn: Optional[str] = None,
+                                supi: Optional[str] = None,
+                                ip_domain: Optional[str] = None,
+                                pcf_uri: Optional[str] = None) -> str:
+        """Ask the PCF to restore the PDU session of a UE this P-CSCF can no
+        longer reach (TS 29.514 clause 4.2.2.27, P-CSCF restoration): the PCF
+        has the SMF release it with "reactivation requested", and the UE
+        re-establishes it and registers again.
+
+        Exactly one of ``ue_ipv4`` / ``ue_ipv6`` (``ValueError`` otherwise).
+        Returns ``"requested"`` (204) or ``"no_session"`` (500
+        ``PDU_SESSION_NOT_AVAILABLE``); raises ``RuntimeError`` on any other
+        answer or a transport failure.
+
+        In the mock every call is recorded in ``pcscf_restorations`` as a dict
+        of its arguments; ``set_pcscf_restoration_outcome`` sets the answer.
+        """
+        if (ue_ipv4 is None) == (ue_ipv6 is None):
+            raise ValueError("sbi.pcscf_restoration: exactly one of ue_ipv4 and ue_ipv6 is required")
+        self.pcscf_restorations.append({
+            "ue_ipv4": ue_ipv4, "ue_ipv6": ue_ipv6, "dnn": dnn, "supi": supi,
+            "ip_domain": ip_domain, "pcf_uri": pcf_uri,
+        })
+        outcome = self._pcscf_restoration_outcome
+        if isinstance(outcome, BaseException) or (isinstance(outcome, type) and issubclass(outcome, BaseException)):
+            raise outcome
+        return outcome
 
     async def delete_session(self, session_id: str) -> bool:
         """Delete an N5 app session.
@@ -15268,6 +15476,40 @@ class MockIpsec:
     """Mock :class:`Ipsec` namespace."""
 
     Transform = _TransformEnum
+
+    @staticmethod
+    def on_restored_binding_dropped(fn: Callable) -> Callable:
+        """Register a handler for the bindings a restart dropped.
+
+        siphon calls it once per binding that was restored from the backend but
+        dropped at startup because its IPsec security associations did not
+        survive the restart, as ``handler(aor, contact, owned_elsewhere)``:
+        ``contact`` is the ``Contact`` as restored (``contact.received`` is the
+        UE address it registered from) and ``owned_elsewhere`` is True when
+        another instance accepted that REGISTER. Called once the script is
+        loaded. A P-CSCF starts P-CSCF restoration for each
+        (``sbi.pcscf_restoration``, TS 23.380 clause 5). Keep it short and hand
+        the work to a task::
+
+            @ipsec.on_restored_binding_dropped
+            def dropped(aor, contact, owned_elsewhere):
+                if not owned_elsewhere:
+                    queue.put_nowait(contact.received)
+
+        In the mock, fire it with ``drop_restored_binding``.
+        """
+        is_async = asyncio.iscoroutinefunction(fn)
+        _registry.register("ipsec.on_restored_binding_dropped", None, fn, is_async)
+        return fn
+
+    def drop_restored_binding(self, aor: str, contact: Any, owned_elsewhere: bool = False) -> None:
+        """Test helper: act as a restart that dropped ``contact`` of ``aor``,
+        calling every ``@ipsec.on_restored_binding_dropped`` handler."""
+        for _, fn, is_async, _meta in _registry.handlers.get("ipsec.on_restored_binding_dropped", []):
+            if is_async:
+                _run_async(fn(aor, contact, owned_elsewhere))
+            else:
+                fn(aor, contact, owned_elsewhere)
 
     def __init__(self) -> None:
         #: First configured protected client port (``ipsec.pcscf_port_c``).

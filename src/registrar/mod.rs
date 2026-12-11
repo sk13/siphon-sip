@@ -6,6 +6,7 @@
 //! This is the in-memory backend (always compiled). Redis and Postgres backends
 //! are feature-gated for later phases.
 
+mod aor;
 pub mod backend;
 pub mod backend_status;
 pub(crate) mod contact_index;
@@ -26,6 +27,7 @@ use std::time::Instant;
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 
+pub use aor::{normalize_aor, normalize_aor_cow, Aor};
 pub use event_hold::{RegisterEventHold, RegisterExchange};
 pub(crate) use shared::block_on_shared;
 pub use shared::SharedReader;
@@ -55,59 +57,6 @@ pub enum RegistrationEvent {
     },
     /// Contacts expired during cleanup.
     Expired { aor: String },
-}
-
-/// Address of Record — the canonical URI that contacts bind to.
-/// Typically `sip:user@domain`.
-pub type Aor = String;
-
-/// Normalize a URI string to canonical AoR form.
-///
-/// - Strip surrounding angle brackets.
-/// - If the input doesn't start with `sip:` or `sips:`, prepend `sip:`.
-/// - Strip URI parameters (`;…`) and headers (`?…`).
-/// - Strip the default port (`:5060` for sip, `:5061` for sips).
-///
-/// The same canonicalization is applied at the Python API boundary and
-/// when populating the alias index, so both writes and reads of an AoR
-/// land on the same key regardless of how the input is spelled.
-pub fn normalize_aor(uri: &str) -> Aor {
-    normalize_aor_cow(uri).into_owned()
-}
-
-/// The canonical form of an AoR, borrowing when the input is already canonical.
-///
-/// Every registrar key is stored canonicalised, so this runs on the lookup path
-/// as well as the write path — and the input is almost always already canonical
-/// there, because the scripting API canonicalises at its own boundary. Trimming
-/// in place and only allocating for the one case that needs it (a scheme to
-/// prepend) keeps a lookup free of the four `String`s the all-owned form built
-/// and threw away.
-pub fn normalize_aor_cow(uri: &str) -> std::borrow::Cow<'_, str> {
-    let uri = uri.trim_start_matches('<').trim_end_matches('>');
-
-    // The scheme decides which port counts as default, so read it before any
-    // trimming that could remove it.
-    let sips = uri.starts_with("sips:");
-    let has_scheme = sips || uri.starts_with("sip:");
-
-    // Parameters and headers are not part of the identity.
-    let uri = uri.split(';').next().unwrap_or(uri);
-    let uri = uri.split('?').next().unwrap_or(uri);
-
-    // Nor is a default port — but only the port that is default *for this
-    // scheme*, so `sip:…:5061` and `sips:…:5060` are explicit and survive.
-    let uri = if sips {
-        uri.trim_end_matches(":5061")
-    } else {
-        uri.trim_end_matches(":5060")
-    };
-
-    if has_scheme {
-        std::borrow::Cow::Borrowed(uri)
-    } else {
-        std::borrow::Cow::Owned(format!("sip:{uri}"))
-    }
 }
 
 /// Whether a contact's `source_transport` is a connection-oriented (stream)
@@ -1018,7 +967,6 @@ impl Registrar {
         // Capture flow tokens before dropping the AoR so the reverse index
         // doesn't strand entries pointing at gone bindings.
         let (removed, sequence) = self.take_bindings(aor);
-        let had_bindings = removed.is_some();
         if let Some(contacts) = removed {
             self.contact_index.remove_all(aor, &contacts);
             for contact in contacts {
@@ -1036,11 +984,6 @@ impl Registrar {
             writer.remove_at(aor, sequence);
         }
         self.drop_aor_state(aor);
-        if had_bindings {
-            if let Some(metrics) = crate::metrics::try_metrics() {
-                metrics.registrations_active.dec();
-            }
-        }
         self.announce(hold, |exchange| RegistrationEvent::Deregistered {
             aor: aor.to_string(),
             exchange,
@@ -1293,6 +1236,39 @@ impl Registrar {
                     .any(|c| !c.is_expired() && c.kind == ContactKind::Ue)
             })
             .count()
+    }
+
+    /// Set `siphon_registrations_active` to
+    /// [`registration_count`](Self::registration_count). The gauge is this
+    /// count, taken when it is read (the admin `/metrics`,
+    /// `/admin/metrics.json` and the standalone Prometheus endpoint), never a
+    /// running sum: the paths that add and remove bindings (REGISTER, expiry,
+    /// de-REGISTER, a shared-store merge, restore eviction, force-unregister)
+    /// each nudged it, and on a live node their sum walked below zero. When
+    /// the store does not answer, the gauge keeps its last value.
+    pub async fn publish_registration_count(&self) {
+        let Some(count) = self.registration_count().await else {
+            return;
+        };
+        if let Some(metrics) = crate::metrics::try_metrics() {
+            metrics.registrations_active.set(count as i64);
+        }
+    }
+
+    /// The registrations the gauge reports: with a backend, the store's count
+    /// ([`aor_count_distributed`](Self::aor_count_distributed)), the same on
+    /// every node that shares it. The local map is not that figure: it holds
+    /// a copy of every AoR a lookup read through from the store, so it counts
+    /// registrations served by other nodes too. Without a backend, the local
+    /// map is the registrar. `None` when the store does not answer.
+    pub async fn registration_count(&self) -> Option<usize> {
+        match self.aor_count_distributed().await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::warn!(%error, "registrations gauge: the registrar store did not answer the count; the gauge keeps its last value");
+                None
+            }
+        }
     }
 
     /// Every AoR holding at least one live UE binding, by its primary key —
@@ -1768,7 +1744,6 @@ impl Registrar {
         let mut removed: Vec<(Aor, Contact)> = Vec::new();
         let mut tokens_to_remove: Vec<String> = Vec::new();
         let mut deregistered: Vec<String> = Vec::new();
-        let mut emptied_count: i64 = 0;
         // The index may list an AoR more than once if an earlier removal path
         // didn't prune it; process each AoR at most once.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1845,7 +1820,6 @@ impl Registrar {
                 // Unless a save refilled it since the entry was released.
                 self.bindings
                     .remove_if(&aor, |_, contacts| contacts.is_empty());
-                emptied_count += 1;
             }
             // Only write through / announce a deregistration when a binding was
             // actually removed or the AoR emptied.  A pure detach mutates only
@@ -1861,11 +1835,6 @@ impl Registrar {
 
         for token in &tokens_to_remove {
             self.tokens.remove(token);
-        }
-        if emptied_count > 0 {
-            if let Some(metrics) = crate::metrics::try_metrics() {
-                metrics.registrations_active.sub(emptied_count);
-            }
         }
         for aor in deregistered {
             self.emit_event(RegistrationEvent::Deregistered {
@@ -2101,11 +2070,6 @@ impl Registrar {
         }
         for (key, aor) in &contacts_to_deindex {
             self.contact_index.remove(*key, aor);
-        }
-        if !empty_aors.is_empty() {
-            if let Some(metrics) = crate::metrics::try_metrics() {
-                metrics.registrations_active.sub(empty_aors.len() as i64);
-            }
         }
         self.trim_shared_freshness();
         let mut announced = 0;
@@ -3875,14 +3839,26 @@ mod tests {
             "sip:alice@example.com",
             "alice@example.com",
             "<sip:alice@example.com>",
-            "sip:alice@example.com:5060",
             "sip:alice@example.com;transport=tcp",
+            "SIP:alice@EXAMPLE.COM",
+            "sip:%61lice@example.com",
+            // The scheme's own default port names the same user.
+            "sip:alice@example.com:5060",
         ] {
             assert!(
                 registrar.is_registered(form),
                 "{form} should resolve to the stored binding"
             );
             assert_eq!(registrar.lookup(form).len(), 1, "{form} should find it");
+        }
+        // Any other port, even the other scheme's default, is explicit and
+        // names a different URI than the binding registered without it.
+        for form in ["sip:alice@example.com:5061", "sip:alice@example.com:5070"] {
+            assert!(
+                !registrar.is_registered(form),
+                "{form} must not match a binding registered without a port"
+            );
+            assert!(registrar.lookup(form).is_empty(), "{form} must not find it");
         }
     }
 
@@ -3928,9 +3904,43 @@ mod tests {
             // The scheme's own default port is not part of the identity...
             ("sip:alice@example.com:5060", "sip:alice@example.com"),
             ("sips:alice@example.com:5061", "sips:alice@example.com"),
-            // ...but the *other* scheme's default port is explicit, and stays.
+            ("SIPS:alice@Example.com:5061", "sips:alice@example.com"),
+            ("sip:alice@[2001:DB8::1]:5060", "sip:alice@[2001:db8::1]"),
+            // ...but any other port is explicit and stays, even the *other*
+            // scheme's default, or one that only ends in the default's digits.
             ("sip:alice@example.com:5061", "sip:alice@example.com:5061"),
+            ("sip:alice@example.com:15060", "sip:alice@example.com:15060"),
             ("sips:alice@example.com:5060", "sips:alice@example.com:5060"),
+            ("sip:alice@example.com:5070", "sip:alice@example.com:5070"),
+            // §19.1.4: scheme and host compare case-insensitively, the user part
+            // case-sensitively.
+            ("SIP:alice@EXAMPLE.com", "sip:alice@example.com"),
+            ("Sips:alice@Example.COM", "sips:alice@example.com"),
+            ("sip:Alice@example.com", "sip:Alice@example.com"),
+            (
+                "sip:alice@[2001:DB8::1]:5070",
+                "sip:alice@[2001:db8::1]:5070",
+            ),
+            // §10.3 step 5 unescapes; §19.1.4 makes only characters outside the
+            // reserved set equal to their %HH form. Unreserved escapes decode,
+            // reserved and control ones stay escaped with the hex uppercased.
+            ("sip:%61lice@example.com", "sip:alice@example.com"),
+            (
+                "sip:alice%2dsmith@example.com",
+                "sip:alice-smith@example.com",
+            ),
+            ("sip:alice%2fbob@example.com", "sip:alice%2Fbob@example.com"),
+            ("sip:alice%40bob@example.com", "sip:alice%40bob@example.com"),
+            ("sip:a%00b@example.com", "sip:a%00b@example.com"),
+            // A malformed escape is left as written rather than guessed at.
+            ("sip:a%zzb@example.com", "sip:a%zzb@example.com"),
+            ("sip:ab%2@example.com", "sip:ab%2@example.com"),
+            // §25.1: the user part may itself contain `;` (a telephone-subscriber's
+            // phone-context). Only parameters after the host are removed.
+            (
+                "sip:+15551234567;phone-context=ims.example.com@ims.example.com;user=phone",
+                "sip:+15551234567;phone-context=ims.example.com@ims.example.com",
+            ),
             (
                 "sip:alice@example.com;transport=tcp",
                 "sip:alice@example.com",
@@ -3978,7 +3988,20 @@ mod tests {
             Cow::Borrowed(_)
         ));
         assert!(matches!(
+            normalize_aor_cow("sip:alice@example.com:5070"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            normalize_aor_cow("sip:alice@example.com:5060"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
             normalize_aor_cow("alice@example.com"),
+            Cow::Owned(_)
+        ));
+        // Only input that is actually rewritten allocates.
+        assert!(matches!(
+            normalize_aor_cow("sip:alice@Example.com"),
             Cow::Owned(_)
         ));
     }
@@ -6001,10 +6024,19 @@ mod tests {
         );
         assert_eq!(
             registrar
+                .registered_aor("<sip:201@example.com;transport=udp>")
+                .as_deref(),
+            Some("sip:201@example.com")
+        );
+        assert_eq!(
+            registrar
                 .registered_aor("<sip:201@example.com:5060>")
                 .as_deref(),
             Some("sip:201@example.com")
         );
+        assert!(registrar
+            .registered_aor("<sip:201@example.com:5070>")
+            .is_none());
         assert!(registrar.registered_aor("sip:202@example.com").is_none());
 
         registrar.set_associated_uris(

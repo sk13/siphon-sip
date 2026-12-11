@@ -28,12 +28,15 @@ pub use adoption::{AdoptedSwap, AdoptionIndex};
 pub use failure::FailureConclusion;
 mod final_answer;
 mod fork;
+mod in_dialog_retry;
 mod local_offer;
+mod peer_adoption;
+#[cfg(test)]
+pub(crate) use peer_adoption::move_race;
 mod replacement;
 mod reserved_id;
 mod route_progress;
 mod session_timer;
-
 pub use dial_branch::SettledDialBranches;
 
 /// How long a torn-down call's SIP Call-IDs stay answerable with 481.
@@ -299,7 +302,8 @@ impl CallActorStore {
     /// our perspective); `to_tag` is *our* tag for that dialog.
     /// Reports which leg matched as well as which call, because the party that
     /// survives a takeover is the *peer* of the named dialog and the caller
-    /// cannot work that out from the call id alone.
+    /// cannot work that out from the call id alone. Any B-leg matches, not only
+    /// the winner: a fork loser's dialog is one a `Replaces` can name too.
     pub fn find_call_by_replaces_dialog(
         &self,
         call_id: &str,
@@ -317,12 +321,14 @@ impl CallActorStore {
                 return Some(ReplacesMatch {
                     call_id: entry.key().clone(),
                     on_a_leg: true,
+                    leg_id: call.a_leg.id.to_string(),
                 });
             }
-            if call.b_legs.iter().any(leg_matches) {
+            if let Some(leg) = call.b_legs.iter().find(|leg| leg_matches(leg)) {
                 return Some(ReplacesMatch {
                     call_id: entry.key().clone(),
                     on_a_leg: false,
+                    leg_id: leg.id.to_string(),
                 });
             }
         }
@@ -443,7 +449,8 @@ impl CallActorStore {
     pub fn detach_a_leg_for_adoption(&self, call_id: &str) -> Option<Leg> {
         let (_, mut call) = self.calls.remove(call_id)?;
         call.shutdown_actors();
-        self.registry.remove_branch(&call.a_leg.branch);
+        // The A-leg's branch is not in the branch index (see
+        // `create_call_with_id`): in a spiral it is another call's B-leg's.
         // The call its watches were kept on is gone, so none may be left
         // reporting a dialog in progress. The adopting call watches the leg
         // afresh if it belongs to a registered AoR.
@@ -668,30 +675,6 @@ impl CallActorStore {
                 call.auth_retry_count
             }
             None => 0,
-        }
-    }
-
-    /// Set the `pending_reinvite` flag on the A-leg or the winning B-leg.
-    ///
-    /// Returns the previous value so callers can implement the RFC 3261
-    /// §14.1 glare check in one step: take-and-check if there was already
-    /// a pending re-INVITE toward this leg.
-    pub fn set_pending_reinvite(&self, call_id: &str, on_a_leg: bool, pending: bool) -> bool {
-        let Some(mut call) = self.calls.get_mut(call_id) else {
-            return false;
-        };
-        let leg = if on_a_leg {
-            Some(&mut call.a_leg)
-        } else {
-            call.winner.and_then(|idx| call.b_legs.get_mut(idx))
-        };
-        match leg {
-            Some(leg) => {
-                let previous = leg.pending_reinvite;
-                leg.pending_reinvite = pending;
-                previous
-            }
-            None => false,
         }
     }
 
@@ -1150,12 +1133,10 @@ impl CallActorStore {
         Some(cseq)
     }
 
-    /// Reserve siphon's owned SDP `o=` identity for the next SDP emitted toward
-    /// one leg of a call: returns `(sdp_session_id, sdp_version)` and
-    /// post-increments the stored version so the next emit is strictly greater
-    /// (RFC 3264 §8). Returns `None` if the call or the requested leg is absent.
-    /// The session-id is stable for the dialog's life; only the version advances.
-    pub fn reserve_leg_sdp_version(&self, call_id: &str, on_a_leg: bool) -> Option<(u64, u64)> {
+    /// Reserve the dialog's `o=` for the next SDP emitted toward one leg of a
+    /// call ([`Dialog::reserve_sdp_origin`]): its username and stable session id
+    /// at the next version (RFC 3264 §8). `None` if the call or leg is absent.
+    pub fn reserve_leg_sdp_origin(&self, call_id: &str, on_a_leg: bool) -> Option<SdpOrigin> {
         let mut call = self.calls.get_mut(call_id)?;
         let winner = call.winner;
         let leg = if on_a_leg {
@@ -1163,23 +1144,18 @@ impl CallActorStore {
         } else {
             winner.and_then(|index| call.b_legs.get_mut(index))
         }?;
-        let identity = (leg.dialog.sdp_session_id, leg.dialog.sdp_version);
-        leg.dialog.sdp_version += 1;
-        Some(identity)
+        Some(leg.dialog.reserve_sdp_origin())
     }
 
     /// Reserve the SDP `o=` identity for a specific B-leg by index (used for a
     /// freshly-dialed leg — e.g. a transfer target — that is not the winner).
-    pub fn reserve_b_leg_sdp_version_by_index(
+    pub fn reserve_b_leg_sdp_origin_by_index(
         &self,
         call_id: &str,
         index: usize,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<SdpOrigin> {
         let mut call = self.calls.get_mut(call_id)?;
-        let leg = call.b_legs.get_mut(index)?;
-        let identity = (leg.dialog.sdp_session_id, leg.dialog.sdp_version);
-        leg.dialog.sdp_version += 1;
-        Some(identity)
+        Some(call.b_legs.get_mut(index)?.dialog.reserve_sdp_origin())
     }
 
     /// Record one leg's own most-recent endpoint SDP (raw). Stored so a
@@ -1247,7 +1223,7 @@ impl CallActorStore {
     fn retire_promoted_referrer(&self, call_id: &str, referrer: &Leg) {
         self.registry
             .remove_call_id(&referrer.dialog.call_id, call_id);
-        self.registry.remove_branch(&referrer.branch);
+        self.registry.remove_branch_of(&referrer.branch, call_id);
         self.remember_terminated(&referrer.dialog.call_id);
     }
 
@@ -1290,7 +1266,8 @@ impl CallActorStore {
             // Clean up A-leg registry entries
             self.registry
                 .remove_call_id(&call.a_leg.dialog.call_id, call_id);
-            self.registry.remove_branch(&call.a_leg.branch);
+            // No A-leg branch to remove: it was never registered, and in a
+            // spiral it is the dialling call's B-leg's (`create_call_with_id`).
             self.remember_terminated(&call.a_leg.dialog.call_id);
             // Clean up B-leg registry entries
             for b_leg in &call.b_legs {

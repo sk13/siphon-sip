@@ -50,6 +50,7 @@ fn context() -> (RegistrationLoopContext, flume::Receiver<OutboundMessage>) {
         ws,
         wss,
         sctp: None,
+        app: None,
     });
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let pool = Arc::new(ConnectionPool::new(
@@ -168,6 +169,7 @@ async fn once_the_hold_has_elapsed_the_entry_stands_down_without_a_register() {
         registrar_uri: format!("sip:{}", test_support::PCSCF),
         destination: test_support::PCSCF.parse().expect("addr"),
         address_str: None,
+        proxy: None,
         transport: Transport::Udp,
         contact: "sip:trunk@192.0.2.1:5060".to_string(),
         call_id: test_support::call_id(&manager, AOR).expect("a call id"),
@@ -709,6 +711,7 @@ async fn a_recovered_entry_registers_on_a_fresh_call_id_with_its_record_still_st
         registrar_uri: format!("sip:{}", test_support::PCSCF),
         destination: test_support::PCSCF.parse().expect("addr"),
         address_str: None,
+        proxy: None,
         transport: Transport::Udp,
         contact: "sip:trunk@192.0.2.1:5060".to_string(),
         call_id: old_call_id.clone(),

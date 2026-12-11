@@ -91,6 +91,9 @@ mod request;
 mod request_script;
 mod response;
 mod response_builder;
+mod restored_binding_drops;
+#[cfg(test)]
+mod restored_binding_drops_tests;
 mod rtpengine_events;
 mod sanitize;
 mod send;
@@ -119,7 +122,15 @@ mod advertised_port_tests;
 #[cfg(test)]
 mod answer_after_preview_tests;
 #[cfg(test)]
+mod app_client_control_tests;
+#[cfg(test)]
+mod app_client_wake_tests;
+#[cfg(test)]
+mod app_transport_send_tests;
+#[cfg(test)]
 mod async_request_handler_tests;
+#[cfg(test)]
+mod b2bua_bye_retransmission_tests;
 #[cfg(test)]
 mod b2bua_conclude_once_tests;
 #[cfg(test)]
@@ -156,6 +167,8 @@ mod conference_roster_tests;
 mod config_reload_security_tests;
 #[cfg(test)]
 mod config_reload_tests;
+#[cfg(test)]
+mod control_adopt_peer_tests;
 #[cfg(test)]
 mod control_bridge_elsewhere_tests;
 #[cfg(test)]
@@ -245,6 +258,8 @@ mod early_update_tests;
 #[cfg(test)]
 mod failure_response_tests;
 #[cfg(test)]
+mod fork_cancel_reason_tests;
+#[cfg(test)]
 mod gateway_allow_methods_tests;
 #[cfg(test)]
 mod handover_no_controller_tests;
@@ -252,6 +267,8 @@ mod handover_no_controller_tests;
 mod held_bye_tests;
 #[cfg(test)]
 mod hunt_path_tests;
+#[cfg(test)]
+mod in_dialog_auth_tests;
 #[cfg(test)]
 mod inbound_drop_tests;
 #[cfg(test)]
@@ -306,6 +323,8 @@ mod originate_auth_tests;
 mod originate_group_tests;
 #[cfg(test)]
 mod originate_media_source_tests;
+#[cfg(test)]
+mod originate_only_in_dialog_tests;
 #[cfg(test)]
 mod originate_progress_tests;
 #[cfg(test)]
@@ -369,6 +388,10 @@ mod proxy_timer_c_tests;
 #[cfg(test)]
 mod public_api_surface;
 #[cfg(test)]
+mod receiver_formats_bridge_tests;
+#[cfg(test)]
+mod receiver_formats_site_tests;
+#[cfg(test)]
 mod recording_finished_event_tests;
 #[cfg(test)]
 mod refer_answer_tests;
@@ -421,6 +444,8 @@ mod script_refer_tests;
 #[cfg(test)]
 mod script_reoffer_body_tests;
 #[cfg(test)]
+mod sdp_origin_continuity_tests;
+#[cfg(test)]
 mod sdp_strip_tests;
 #[cfg(test)]
 mod seat_reoffer_tests;
@@ -440,6 +465,8 @@ mod shutdown_teardown_tests;
 mod single_leg_warning_tests;
 #[cfg(test)]
 mod single_listener_snapshot_tests;
+#[cfg(test)]
+mod siprec_src_tests;
 #[cfg(test)]
 mod spiral_invite_tests;
 #[cfg(test)]
@@ -529,24 +556,25 @@ pub use b2bua::{
 // does not grow a surface by accident, published or not.
 pub(crate) use b2bua::{
     any_early_offer, b2bua_accept_refer_call_dialling, b2bua_accept_refer_controller_with_state,
-    b2bua_accept_refer_script, b2bua_adopt_replaced, b2bua_answer_call_anchored_with_flags,
-    b2bua_cancel_dial_with_state, b2bua_complete_refer, b2bua_complete_refer_with_state,
-    b2bua_dial_call, b2bua_drop_call, b2bua_media_profile, b2bua_originate_group_create,
-    b2bua_originate_group_start, b2bua_originate_prepare_with_contact_host,
-    b2bua_originate_with_route, b2bua_reject_call_with_headers, b2bua_reoffer,
-    b2bua_replace_peer_dialling, b2bua_send_info, b2bua_session_sdp, b2bua_set_local_contact,
-    b2bua_set_session_timer, b2bua_take_over_is_anchored, bridge_calls_with_state,
-    check_reoffer_headers, checked_contact_host, checked_contact_user, dial_answered_payload,
-    dial_branch_identity, dial_branch_summary, dial_bridge_caller, dial_bridge_join,
-    dial_bridge_refuse_phone, dial_bridge_spec, dial_bridge_start, dial_targets_for_aor,
-    forget_sent_info, set_caller_contact_host, set_caller_contact_user, AdoptRequest,
+    b2bua_accept_refer_script, b2bua_adopt_peer_with_state, b2bua_adopt_replaced,
+    b2bua_answer_call_anchored_with_flags, b2bua_cancel_dial_with_state, b2bua_complete_refer,
+    b2bua_complete_refer_with_state, b2bua_dial_call, b2bua_drop_call, b2bua_media_profile,
+    b2bua_originate_group_create, b2bua_originate_group_start,
+    b2bua_originate_prepare_with_contact_host, b2bua_originate_with_route,
+    b2bua_reject_call_with_headers, b2bua_reoffer, b2bua_replace_peer_dialling, b2bua_send_info,
+    b2bua_session_sdp, b2bua_set_local_contact, b2bua_set_session_timer,
+    b2bua_take_over_is_anchored, bridge_calls_with_state, check_reoffer_headers,
+    checked_contact_host, checked_contact_user, dial_answered_payload, dial_branch_identity,
+    dial_branch_summary, dial_bridge_caller, dial_bridge_join, dial_bridge_refuse_phone,
+    dial_bridge_spec, dial_bridge_start, dial_targets_for_aor, forget_sent_info,
+    set_caller_contact_host, set_caller_contact_user, AdoptPeerRequest, AdoptRequest,
     CallerContactHostRefusal, ControllerReferRefusal, DialBridgeCaller, DialBridgeListener,
     DialBridgePlan, DialBridgeRefusal, DialBridgeSender, DialBridgeSignal, DialBridgeStartError,
     DialCancelRefusal, DialError, DialOffer, DialShaping, DialTarget, DispatcherHandle,
     DropOutcome, OriginateGroupAnswers, OriginateGroupFailure, OriginateGroupSink,
     OriginateGroupSpec, OriginateGroupStrategy, OriginateGroupWinner, OriginateLegProgress,
-    ReplacementDial, RunningDispatcher, DIAL_BRIDGE_CALLER_GONE, DIAL_CANCELLED,
-    DIAL_RINGBACK_ORIGIN,
+    PeerAdoptionRefusal, ReplacementDial, RunningDispatcher, DIAL_BRIDGE_CALLER_GONE,
+    DIAL_CANCELLED, DIAL_RINGBACK_ORIGIN,
 };
 pub(crate) use b2bua::{
     b2bua_dial_refusal, b2bua_progress_call_anchored_from, b2bua_progress_call_anchored_with_flags,
@@ -877,11 +905,18 @@ pub async fn run(
             product_name,
             product_version,
         )),
-        li_siprec_srs_uri: config
+        // Config load refuses an unusable srs_uri on an enabled block; one on
+        // a disabled block records nothing, as li.record() is off there.
+        li_siprec_target: config
             .lawful_intercept
             .as_ref()
             .and_then(|li| li.siprec.as_ref())
-            .map(|siprec| siprec.srs_uri.clone()),
+            .and_then(|siprec| {
+                siprec
+                    .target()
+                    .map_err(|error| error!(%error, "lawful_intercept.siprec: no SRS"))
+                    .ok()
+            }),
         li_siprec_rtpengine_profile: config
             .lawful_intercept
             .as_ref()
@@ -935,7 +970,10 @@ pub async fn run(
         cdr_sessions: Arc::new(DashMap::new()),
         pending_inbound_refer: Arc::new(PendingInboundReferStore::default()),
         answered_refers: Arc::new(AnsweredReferStore::default()),
+        answered_byes: Arc::new(AnsweredByeStore::default()),
         controller_refers: Arc::new(ControllerReferStore::default()),
+        released_referrers: Arc::new(ReleasedReferrerStore::default()),
+        peer_adoptions: Arc::new(PeerAdoptionStore::default()),
         deferred_referrer_bye: Arc::new(DeferredReferrerByeStore::default()),
         parse_error_log: Arc::new(ParseErrorLimiter::default()),
         // Interception is enforced here, not in the script. `LI_MANAGER` is
@@ -972,6 +1010,7 @@ pub async fn run(
     spawn_dialog_state_sweep(&state);
 
     spawn_registrar_events(&state, registrar_event_rx);
+    restored_binding_drops::spawn(&state);
 
     spawn_registrant_events(&state);
 

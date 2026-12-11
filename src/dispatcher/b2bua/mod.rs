@@ -12,6 +12,7 @@
 //! enforces that direction.
 
 mod ack;
+mod adopt_peer;
 mod adopt_replaced;
 mod adopt_resume;
 mod b_leg;
@@ -20,6 +21,7 @@ mod bridge_offered;
 mod bridge_relay;
 mod builders;
 mod bye;
+mod bye_answered;
 mod cancel;
 mod contact_host;
 mod contact_user;
@@ -59,9 +61,11 @@ mod refer_answered;
 mod refer_controller;
 mod refer_outbound;
 mod refresh_answer;
+mod released_referrer;
 #[cfg(test)]
 pub(crate) use refresh_answer::on_marker_published;
 mod refresh_offer_relay;
+mod reinvite_auth;
 mod reinvite_in;
 mod reinvite_out;
 mod reinvite_timeout;
@@ -84,6 +88,7 @@ mod update;
 mod update_media;
 
 pub use ack::*;
+pub use adopt_peer::*;
 pub use adopt_replaced::*;
 pub use adopt_resume::*;
 pub use b_leg::*;
@@ -91,6 +96,7 @@ pub use bridge::*;
 pub use bridge_relay::*;
 pub use builders::*;
 pub use bye::*;
+pub use bye_answered::*;
 pub use cancel::*;
 pub(crate) use contact_host::*;
 pub(crate) use contact_user::*;
@@ -131,9 +137,11 @@ pub use refer_answered::*;
 pub use refer_controller::*;
 pub use refer_outbound::*;
 pub use refresh_offer_relay::*;
+pub use reinvite_auth::*;
 pub use reinvite_in::*;
 pub use reinvite_out::*;
 pub use reinvite_timeout::*;
+pub use released_referrer::*;
 pub use reliable::*;
 pub use reoffer_hook::*;
 pub use response::*;

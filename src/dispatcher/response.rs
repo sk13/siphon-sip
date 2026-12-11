@@ -93,7 +93,10 @@ pub(super) fn handle_response(
 
                             // RTPEngine subscribe_answer: complete the media fork
                             // by sending the SRS's answer SDP back to RTPEngine.
-                            if !message.body.is_empty() {
+                            // Once: a retransmitted 2xx (RFC 3261 §13.3.1.4) is
+                            // only ACKed again below.
+                            let retransmitted = state.recording_manager.is_active(&session_id);
+                            if !retransmitted && !message.body.is_empty() {
                                 if let Some(ref rtpengine_set) = state.rtpengine_set {
                                     if let Some((
                                         original_call_id,
@@ -143,25 +146,12 @@ pub(super) fn handle_response(
                             }
 
                             // Build and send ACK for 2xx (RFC 3261 §13.2.2.4).
-                            if let Some((ack, destination, transport)) = state
-                                .recording_manager
-                                .handle_success(&session_id, to_tag, state.local_addr)
-                            {
-                                let data = Bytes::from(ack.to_bytes());
-                                let target = RelayTarget {
-                                    address: destination,
-                                    transport: Some(transport),
-                                    server_name: None,
-                                    verify_server: None,
-                                };
-                                send_to_target(
-                                    data,
-                                    &target,
-                                    transport,
-                                    ConnectionId::default(),
-                                    None,
-                                    state,
-                                );
+                            if let Some(ack) = state.recording_manager.handle_success(
+                                &session_id,
+                                to_tag,
+                                state.local_addr,
+                            ) {
+                                send_to_srs(ack, state);
                             }
                         } else if status_code >= 300 {
                             state
@@ -957,7 +947,12 @@ pub(super) fn handle_response(
                             status = status_code,
                             "fork: forwarding 2xx, cancelling others"
                         );
-                        cancel_other_fork_branches(client_key, &server_key, state);
+                        cancel_other_fork_branches(
+                            client_key,
+                            &server_key,
+                            crate::transaction::cancel::answered_elsewhere(),
+                            state,
+                        );
                     }
                     crate::proxy::fork::ForkAction::ForwardAnother2xx => {
                         // Two branches answered at the same moment on two
@@ -970,7 +965,8 @@ pub(super) fn handle_response(
                             status = status_code,
                             "fork: forwarding 6xx, cancelling others"
                         );
-                        cancel_other_fork_branches(client_key, &server_key, state);
+                        // Declined, not answered: no RFC 3326 Reason claims otherwise.
+                        cancel_other_fork_branches(client_key, &server_key, &[], state);
                     }
                     crate::proxy::fork::ForkAction::ForwardProvisional(_code) => {
                         // Forward provisional upstream (no cleanup)

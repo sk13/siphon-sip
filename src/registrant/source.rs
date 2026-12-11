@@ -75,6 +75,12 @@ pub struct RegistrantRow {
     /// Contact URI override. Generated from the local address when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact: Option<String>,
+    /// User part of the generated Contact (e.g. the trunk's number) in place
+    /// of `username`, for a provider that routes inbound calls by the Contact
+    /// user. Address, transport and node token stay generated. An RFC 3261
+    /// user part; empty or null: the username. Ignored when `contact` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_user: Option<String>,
     /// `udp` (default), `tcp` or `tls`.
     #[serde(default = "default_transport")]
     pub transport: String,
@@ -87,6 +93,11 @@ pub struct RegistrantRow {
     /// see `gateway.backend`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    /// Optional outbound proxy, a SIP URI (`sip:host[:port][;transport=...]`,
+    /// `sips:` is TLS). Every request of the trunk is sent to it instead of the
+    /// registrar's host, which then is never resolved. Empty or null: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     /// How long, in seconds, this node may keep refreshing the trunk after it
     /// last read this row, once the source has become unreadable. Past it the
     /// node stops registering the trunk without sending a REGISTER: the
@@ -132,8 +143,14 @@ pub struct DesiredRegistrant {
     pub realm: Option<String>,
     pub interval: Option<u32>,
     pub contact: Option<String>,
+    /// The row's `contact_user`, validated, `None` when absent or empty. Part
+    /// of the [fingerprint](Self::fingerprint).
+    pub contact_user: Option<String>,
     pub transport: String,
     pub gateway: Option<String>,
+    /// The row's `proxy`, trimmed, `None` when absent or empty. Part of the
+    /// [fingerprint](Self::fingerprint), so editing it re-applies the trunk.
+    pub proxy: Option<String>,
     /// See [`RegistrantRow::hold_secs`]. Not part of the
     /// [fingerprint](Self::fingerprint): it changes when this node stops
     /// registering, not what it registers.
@@ -169,6 +186,21 @@ impl DesiredRegistrant {
                 &row.transport,
             ));
         }
+        let proxy = row
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+            .map(str::to_string);
+        // Refused here, with the rest of the row, not when the entry is built.
+        crate::config::OutboundProxy::parse_optional(
+            "`proxy` column",
+            proxy.as_deref(),
+            crate::config::parse_outbound_transport(&transport)
+                .unwrap_or(crate::transport::Transport::Udp),
+        )?;
+        let contact_user =
+            super::parse_contact_user("`contact_user` column", row.contact_user.as_deref())?;
         let hold_secs = match row.hold_secs {
             None => None,
             Some(seconds) => Some(u32::try_from(seconds).map_err(|_| {
@@ -183,8 +215,10 @@ impl DesiredRegistrant {
             realm: row.realm.clone(),
             interval: row.interval,
             contact: row.contact.clone(),
+            contact_user,
             transport,
             gateway: row.gateway.clone(),
+            proxy,
             hold_secs,
         }))
     }
@@ -216,8 +250,10 @@ impl DesiredRegistrant {
         self.realm.hash(&mut hasher);
         self.interval.hash(&mut hasher);
         self.contact.hash(&mut hasher);
+        self.contact_user.hash(&mut hasher);
         self.transport.hash(&mut hasher);
         self.gateway.hash(&mut hasher);
+        self.proxy.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -289,20 +325,22 @@ pub fn entry_from_desired(
 
     // Narrowed to udp/tcp/tls by `DesiredRegistrant::from_row`, so the fallback
     // is only ever reached by "udp" itself.
-    let transport = crate::config::parse_outbound_transport(&desired.transport)
+    let entry_transport = crate::config::parse_outbound_transport(&desired.transport)
         .unwrap_or(crate::transport::Transport::Udp);
-    let default_port: u16 = if transport == crate::transport::Transport::Tls {
-        5061
-    } else {
-        5060
-    };
-    let address_str = if registrar_host.contains(':') {
-        registrar_host.to_string()
-    } else {
-        format!("{registrar_host}:{default_port}")
-    };
-    let destination = crate::gateway::resolve_address(&address_str)
-        .map_err(|error| format!("cannot resolve registrar {registrar_host:?}: {error}"))?;
+    let proxy = crate::config::OutboundProxy::parse_optional(
+        "`proxy` column",
+        desired.proxy.as_deref(),
+        entry_transport,
+    )?;
+    // With a proxy the registrar is only the Request-URI: it is never resolved.
+    let planned =
+        super::destination::RegistrarDestination::plan(&desired.registrar, entry_transport, proxy);
+    let transport = planned.transport;
+    let (destination, peer_addresses) =
+        planned.resolve_all(&format!("registrar {registrar_host:?}"))?;
+    let is_hostname = planned.is_hostname();
+    let address_str = planned.address_str;
+    let proxy = planned.proxy;
 
     let mut entry = super::RegistrantEntry::new(
         desired.aor.clone(),
@@ -319,12 +357,16 @@ pub fn entry_from_desired(
     )
     .from_source(desired.fingerprint());
     entry.hold_secs = desired.hold_secs;
+    entry.peer_addresses = peer_addresses;
 
     // Only a hostname gets re-resolved on failure; a literal has nothing to
     // re-resolve to.
-    if address_str.parse::<std::net::SocketAddr>().is_err() {
+    if is_hostname {
         entry.address_str = Some(address_str);
     }
+    let mut entry = entry.with_outbound_proxy(proxy);
+    entry.contact_user = desired.contact_user.clone();
+    super::entry_config::warn_contact_wins(&entry);
     Ok(entry)
 }
 
@@ -677,9 +719,11 @@ mod postgres {
             realm: text(row, "realm"),
             interval: integer(row, "interval").map(|value| value.max(0) as u32),
             contact: text(row, "contact"),
+            contact_user: text(row, "contact_user"),
             transport: text(row, "transport").unwrap_or_else(|| "udp".to_string()),
             enabled: boolean(row, "enabled").unwrap_or(true),
             gateway: text(row, "gateway"),
+            proxy: text(row, "proxy"),
             hold_secs: integer(row, "hold_secs"),
         }
     }
@@ -995,9 +1039,11 @@ mod tests {
             realm: None,
             interval: None,
             contact: None,
+            contact_user: None,
             transport: "udp".to_string(),
             enabled: true,
             gateway: None,
+            proxy: None,
             hold_secs: None,
         }
     }
@@ -1013,6 +1059,157 @@ mod tests {
             .iter()
             .map(|entry| (entry.aor.clone(), entry.fingerprint()))
             .collect()
+    }
+
+    // --- Outbound proxy ---
+
+    #[test]
+    fn a_row_proxy_is_carried_trimmed_and_an_empty_one_is_none() {
+        let mut with_proxy = row("sip:a@carrier.example");
+        with_proxy.proxy = Some("  sip:127.0.0.1:5090;transport=tcp ".to_string());
+        let desired = DesiredRegistrant::from_row(&with_proxy)
+            .expect("valid")
+            .expect("enabled");
+        assert_eq!(
+            desired.proxy.as_deref(),
+            Some("sip:127.0.0.1:5090;transport=tcp")
+        );
+        for empty in [None, Some(String::new()), Some("   ".to_string())] {
+            let mut none = row("sip:a@carrier.example");
+            none.proxy = empty;
+            let desired = DesiredRegistrant::from_row(&none)
+                .expect("valid")
+                .expect("enabled");
+            assert_eq!(desired.proxy, None);
+        }
+    }
+
+    #[test]
+    fn a_row_with_a_bad_proxy_is_refused_naming_the_column() {
+        let mut bad = row("sip:a@carrier.example");
+        bad.proxy = Some("sbc.example.com".to_string());
+        let error = DesiredRegistrant::from_row(&bad).expect_err("not a SIP URI");
+        assert!(error.contains("`proxy` column"), "{error}");
+    }
+
+    #[test]
+    fn editing_the_proxy_changes_the_fingerprint_so_the_trunk_re_applies() {
+        let base = desired("sip:a@carrier.example");
+        let mut moved = row("sip:a@carrier.example");
+        moved.proxy = Some("sip:127.0.0.1:5090".to_string());
+        let moved = DesiredRegistrant::from_row(&moved)
+            .expect("valid")
+            .expect("enabled");
+        assert_ne!(base.fingerprint(), moved.fingerprint());
+        let actions = reconcile(&[moved], &live_from(&[&base]));
+        assert!(matches!(actions.as_slice(), [ReconcileAction::Update(_)]));
+    }
+
+    // --- Contact user ---
+
+    #[test]
+    fn a_row_contact_user_is_validated_trimmed_and_carried_to_the_entry() {
+        let mut numbered = row("sip:a@carrier.example");
+        numbered.registrar = "sip:127.0.0.1:5060".to_string();
+        numbered.contact_user = Some(" +15550100100 ".to_string());
+        let desired = DesiredRegistrant::from_row(&numbered)
+            .expect("valid")
+            .expect("enabled");
+        assert_eq!(desired.contact_user.as_deref(), Some("+15550100100"));
+        let entry = entry_from_desired(&desired, 3600).expect("entry");
+        assert_eq!(entry.contact_user.as_deref(), Some("+15550100100"));
+        assert_eq!(entry.generated_contact_user(), "+15550100100");
+        for empty in [None, Some(String::new()), Some("  ".to_string())] {
+            let mut plain = row("sip:a@carrier.example");
+            plain.contact_user = empty;
+            let desired = DesiredRegistrant::from_row(&plain)
+                .expect("valid")
+                .expect("enabled");
+            assert_eq!(desired.contact_user, None);
+        }
+    }
+
+    #[test]
+    fn a_row_with_a_contact_user_that_is_no_user_part_is_refused_naming_the_column() {
+        let mut bad = row("sip:a@carrier.example");
+        bad.contact_user = Some("1234@carrier.example".to_string());
+        let error = DesiredRegistrant::from_row(&bad).expect_err("refused");
+        assert!(error.contains("`contact_user` column"), "{error}");
+    }
+
+    #[test]
+    fn editing_the_contact_user_changes_the_fingerprint_so_the_trunk_re_registers() {
+        let base = desired("sip:a@carrier.example");
+        let mut numbered = row("sip:a@carrier.example");
+        numbered.contact_user = Some("+15550100100".to_string());
+        let numbered = DesiredRegistrant::from_row(&numbered)
+            .expect("valid")
+            .expect("enabled");
+        assert_ne!(base.fingerprint(), numbered.fingerprint());
+    }
+
+    #[test]
+    fn the_http_row_reads_contact_user_and_omits_it_when_absent() {
+        let parsed: RegistrantRow = serde_json::from_str(
+            r#"{"aor":"sip:a@carrier.example","registrar":"sip:carrier.example","username":"acct","password":"x","contact_user":"+15550100100"}"#,
+        )
+        .expect("a row");
+        assert_eq!(parsed.contact_user.as_deref(), Some("+15550100100"));
+        let without: RegistrantRow = serde_json::from_str(
+            r#"{"aor":"sip:a@carrier.example","registrar":"sip:carrier.example","username":"acct","password":"x"}"#,
+        )
+        .expect("a row");
+        assert_eq!(without.contact_user, None);
+        assert!(!serde_json::to_string(&without)
+            .expect("json")
+            .contains("contact_user"));
+    }
+
+    #[test]
+    fn a_row_with_a_proxy_builds_an_entry_that_never_resolves_the_registrar() {
+        let mut proxied = row("sip:a@carrier.example");
+        proxied.registrar = "sip:registrar.invalid".to_string();
+        proxied.proxy = Some("sip:127.0.0.1:5090".to_string());
+        let desired = DesiredRegistrant::from_row(&proxied)
+            .expect("valid")
+            .expect("enabled");
+        let entry = entry_from_desired(&desired, 3600).expect("no DNS needed");
+        assert_eq!(
+            entry.destination,
+            "127.0.0.1:5090"
+                .parse::<std::net::SocketAddr>()
+                .expect("addr")
+        );
+        assert_eq!(entry.registrar_uri, "sip:registrar.invalid");
+        assert!(entry.outbound_proxy.is_some());
+        assert_eq!(entry.source_fingerprint, Some(desired.fingerprint()));
+
+        // The same row without the proxy needs the registrar to resolve.
+        let mut unproxied = proxied.clone();
+        unproxied.proxy = None;
+        let desired = DesiredRegistrant::from_row(&unproxied)
+            .expect("valid")
+            .expect("enabled");
+        assert!(entry_from_desired(&desired, 3600).is_err());
+    }
+
+    #[test]
+    fn the_http_contract_reads_a_proxy_and_null_means_none() {
+        let parse_row = |json: &str| -> RegistrantRow {
+            serde_json::from_str(json).expect("the contract parses")
+        };
+        let with = parse_row(
+            r#"{"aor":"sip:a@x.example","registrar":"sip:r.invalid","username":"a","password":"p","proxy":"sip:sbc.example.com"}"#,
+        );
+        assert_eq!(with.proxy.as_deref(), Some("sip:sbc.example.com"));
+        let null = parse_row(
+            r#"{"aor":"sip:a@x.example","registrar":"sip:r.invalid","username":"a","password":"p","proxy":null}"#,
+        );
+        assert_eq!(null.proxy, None);
+        let absent = parse_row(
+            r#"{"aor":"sip:a@x.example","registrar":"sip:r.invalid","username":"a","password":"p"}"#,
+        );
+        assert_eq!(absent.proxy, None);
     }
 
     // --- Row validation ---

@@ -1201,8 +1201,8 @@ auth:
 #   siphon-rtp           — native siphon-rtp engine, JSON over a persistent TCP
 #                          connection (reliable, optional auth, server-pushed
 #                          DTMF/media-timeout events on the same connection).
-#                          EXPERIMENTAL — the siphon-rtp engine is pre-release;
-#                          use rtpengine in production until it stabilises.
+#                          Soak-tested from siphon-rtp 1.0.0; known limits in
+#                          docs/media-engines.md.
 #   rtpproxy             — classic rtpproxy relay, text over UDP (siphon rewrites
 #                          the SDP itself); for migrating an existing
 #                          OpenSIPS/Kamailio/Sippy + rtpproxy deployment
@@ -1244,9 +1244,10 @@ auth:
 #         weight: 1
 #         timeout_ms: 2000
 #
-# --- native siphon-rtp backend (EXPERIMENTAL) ---
-# The siphon-rtp media engine is pre-release; this backend is not yet
-# recommended for production. SIPREC/MPTY are not implemented on it yet.
+# --- native siphon-rtp backend ---
+# Soak-tested from siphon-rtp 1.0.0 (known limits in docs/media-engines.md).
+# siphon as a SIPREC recording client is not supported on it yet (the SRS
+# role, `srs:`, runs on siphon-rtp only).
 # Single instance:
 # media:
 #   backend: siphon-rtp
@@ -2959,6 +2960,65 @@ log:
 #   control.inbound is what happens when no @b2bua.on_invite handler exists to
 #   decide. Setting it also turns B2BUA mode on by itself, the way a registered
 #   @b2bua.* handler does.
+
+# ---------------------------------------------------------------------------
+# App clients: WebRTC apps that signal over HTTPS and a data channel
+# ---------------------------------------------------------------------------
+# A listener takes an app's signed offer on POST /notify, has the operator's
+# auth service say whose signature it is, and answers it with a data-only call
+# on the native siphon-rtp engine (required: without it no listener starts).
+# The app then rings over the data channel, and siphon places that as a SIP
+# call from sip:<identity>@<domain> to sip:<dialled>@<domain>, with the
+# identity in P-Asserted-Identity, through the normal B2BUA path.
+#
+# The channel stays up after a call and the app can ring again on it. That
+# ring is checked first: siphon posts {listener, identity, recheck: true,
+# received_at} to auth.url, and anything but 200 {ok: true} refuses it
+# ({ok: false, status, close: true} ends the channel too). While a channel is
+# up the app counts as present. POST /admin/app_clients/revoke {identity}
+# ends every session of an identity at once.
+#
+# Calls to an app: a dial, originate or script call to sip:<identity>@<domain>
+# goes to the listener's front door. The media engine makes a data-only offer
+# for the call (offer_local; the engine must run with --ice-full), and siphon
+# posts {type: "wake", listener, identity, caller, caller_display, call_nonce,
+# session_id, sdp, candidates, sent_at, expires_at} to wake.url so the
+# operator can push the offer to the app. The woken app answers it with a
+# /notify {type: "answer", from, to, sdp, candidates, callNonce}: matched by
+# callNonce, or without one by the pair while only one call waits for it; its
+# from must be the identity woken (else 403); it is not sent to auth.url. The
+# answer brings up the app's data channel, siphon opens "chat" on it and rings
+# the app there; the app's answer on the channel takes the call. A /notify
+# {type: "reject"} declines it (603). A webhook that says {ok: false, status:
+# "no-device"} or no answer in answer_timeout_ms is 480 "App Not Reached", an
+# offer the engine refuses or a failed webhook 480 "Wake Failed". When the
+# call is answered, declined or given up, siphon posts {type: "cancel",
+# listener, identity, call_nonce, reason} (answered-elsewhere, declined or
+# caller-cancelled) so the push can be withdrawn. An INVITE to an app must
+# carry an offer: a controller dial does so for an app target by itself. With
+# no wake block every call to the domain is 480 "App Not Reached".
+# app_clients:
+#   - name: apps                      # in logs, metrics and the auth request
+#     listen: "0.0.0.0:9443"
+#     domain: app.example.invalid     # the SIP domain the apps are users in
+#     tls:                            # absent = plain HTTP behind a TLS proxy
+#       certificate: /etc/siphon/apps.crt
+#       private_key: /etc/siphon/apps.key
+#     auth:
+#       url: https://auth.example.invalid/verify
+#       timeout_ms: 5000              # no answer in time = 503, never a yes
+#       # Sent as Authorization: Bearer on every call to url. Needs https://,
+#       # or http:// to a loopback host.
+#       bearer_token_file: /etc/siphon/app-auth.token
+#     max_age_ms: 300000              # oldest signed x-data timestamp accepted
+#     max_future_ms: 30000            # how far ahead of siphon's clock it may be
+#     idle_timeout_ms: 300000         # channel with no call; 10000 to 3600000
+#     max_session_ms: 43200000        # channel lifetime; 60000 to 86400000
+#     wake:                           # optional: calls to the apps
+#       url: https://push.example.invalid/wake
+#       timeout_ms: 5000              # the webhook's answer; no answer = 480
+#       answer_timeout_ms: 30000      # for the woken app to answer; 1000 to 300000
+#       bearer_token_file: /etc/siphon/app-wake.token   # as for auth
 
 # ---------------------------------------------------------------------------
 # Script configuration: tables the script reads through `config`

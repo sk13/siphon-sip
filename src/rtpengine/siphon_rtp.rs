@@ -47,8 +47,10 @@ use super::profile::{NgFlags, WsTeeDirection, WsVadEngine};
 /// requests start at 1.
 const HANDSHAKE_REQUEST_ID: u64 = 0;
 
+mod app_association;
 mod conference;
 mod connection;
+mod data_channel;
 mod events;
 mod far_leg;
 mod identity;
@@ -63,6 +65,7 @@ mod tee;
 mod unknown_reason_tests;
 mod waiters;
 mod x3_at_offer;
+pub use app_association::{AppAssociation, ReleaseNotice};
 use connection::connection_manager;
 #[cfg(test)]
 pub(crate) use events::ws_split_end_reason_name;
@@ -160,6 +163,10 @@ pub(crate) fn profile_flags_from_ng(flags: &NgFlags) -> ProfileFlags {
         // defaults, which serialise away, so every frame is what it was.
         video: None,
         video_relay: siphon_rtp_proto::VideoRelay::Passthrough,
+        // siphon-sip does not mint TURN credentials bound to a call.
+        turn_tag: None,
+        // The formats the receiving party already agreed, per call.
+        receiver_formats: flags.receiver_formats.clone(),
     }
 }
 
@@ -1168,6 +1175,8 @@ pub struct SiphonRtpClientSet {
     affinity: DashMap<String, usize>,
     /// Who is told of each engine call the set creates or ends.
     calls: CallWatch,
+    /// Phone calls riding an app's data-only call.
+    associations: app_association::AppAssociations,
 }
 
 impl SiphonRtpClientSet {
@@ -1221,6 +1230,7 @@ impl SiphonRtpClientSet {
             counter: AtomicU64::new(0),
             affinity: DashMap::new(),
             calls: CallWatch::default(),
+            associations: app_association::AppAssociations::default(),
         }))
     }
 
@@ -1829,6 +1839,7 @@ mod tests {
                             Command::Offer { .. }
                             | Command::Reoffer { .. }
                             | Command::Answer { .. } => CmdResult::Ok {
+                                stream_id: None,
                                 sdp: Some("v=0\r\nc=IN IP4 203.0.113.1\r\n".to_string()),
                                 duration_ms: None,
                                 to_tag: None,
@@ -1839,6 +1850,7 @@ mod tests {
                                 recording_id: None,
                             },
                             _ => CmdResult::Ok {
+                                stream_id: None,
                                 sdp: None,
                                 duration_ms: None,
                                 to_tag: None,
@@ -1918,6 +1930,7 @@ mod tests {
                             | Command::Reoffer { .. }
                             | Command::Answer { .. }
                             | Command::AnswerLocal { .. } => CmdResult::Ok {
+                                stream_id: None,
                                 sdp: Some("v=0\r\nc=IN IP4 203.0.113.1\r\n".to_string()),
                                 duration_ms: None,
                                 to_tag: None,
@@ -1928,6 +1941,7 @@ mod tests {
                                 recording_id: None,
                             },
                             _ => CmdResult::Ok {
+                                stream_id: None,
                                 sdp: None,
                                 duration_ms: None,
                                 to_tag: None,
@@ -1998,6 +2012,7 @@ mod tests {
                             Command::Offer { .. } => {
                                 let _ = seen_tx.send("offer".to_string());
                                 CmdResult::Ok {
+                                    stream_id: None,
                                     sdp: Some("v=0\r\nc=IN IP4 203.0.113.9\r\n".to_string()),
                                     duration_ms: None,
                                     to_tag: None,
@@ -2009,6 +2024,7 @@ mod tests {
                                 }
                             }
                             _ => CmdResult::Ok {
+                                stream_id: None,
                                 sdp: None,
                                 duration_ms: None,
                                 to_tag: None,
@@ -2303,6 +2319,12 @@ mod tests {
             rtcp_mux: vec!["require".into()],
             text_events: true,
             sip_call_id: Some("a84b4c76e66710@pc33.example.test".into()),
+            receiver_formats: vec![siphon_rtp_proto::AgreedFormat {
+                payload_type: 101,
+                encoding: "telephone-event".into(),
+                clock_rate: 8000,
+                channels: 1,
+            }],
         };
 
         let expected = ProfileFlags {
@@ -2347,9 +2369,58 @@ mod tests {
             key_mgmt: None,
             video: None,
             video_relay: siphon_rtp_proto::VideoRelay::Passthrough,
+            turn_tag: None,
+            receiver_formats: vec![siphon_rtp_proto::AgreedFormat {
+                payload_type: 101,
+                encoding: "telephone-event".into(),
+                clock_rate: 8000,
+                channels: 1,
+            }],
         };
 
         assert_eq!(profile_flags_from_ng(&ng), expected);
+    }
+
+    /// `receiver_formats` reaches the JSON wire when stamped and is absent
+    /// when it is not (the engine reads absent as "present the SDP as before").
+    #[test]
+    fn receiver_formats_reach_the_json_wire_only_when_stamped() {
+        let mut ng = NgFlags::default();
+        let unstamped = serde_json::to_value(profile_flags_from_ng(&ng)).unwrap();
+        assert!(unstamped.get("receiver_formats").is_none());
+
+        ng.stamp_receiver_formats(
+            vec![siphon_rtp_proto::AgreedFormat {
+                payload_type: 101,
+                encoding: "telephone-event".into(),
+                clock_rate: 8000,
+                channels: 1,
+            }],
+            "call-1",
+        );
+        let stamped = serde_json::to_value(profile_flags_from_ng(&ng)).unwrap();
+        assert_eq!(stamped["receiver_formats"][0]["payload_type"], 101);
+        assert_eq!(
+            stamped["receiver_formats"][0]["encoding"],
+            "telephone-event"
+        );
+    }
+
+    /// A list the engine would refuse is left out, not sent.
+    #[test]
+    fn receiver_formats_the_engine_would_refuse_are_not_stamped() {
+        let format = |payload_type| siphon_rtp_proto::AgreedFormat {
+            payload_type,
+            encoding: "PCMU".into(),
+            clock_rate: 8000,
+            channels: 1,
+        };
+        let mut ng = NgFlags::default();
+        ng.stamp_receiver_formats(vec![format(0), format(0)], "call-1");
+        assert!(ng.receiver_formats.is_empty());
+        // Positive control: the same entry once is kept.
+        ng.stamp_receiver_formats(vec![format(0)], "call-1");
+        assert_eq!(ng.receiver_formats.len(), 1);
     }
 
     /// Each new 0.3.0 profile field must reach the **wire**, not merely the
@@ -3488,6 +3559,7 @@ mod tests {
                 &Response {
                     id: 1,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some("v=0\r\nc=IN IP4 203.0.113.1\r\n".into()),
                         duration_ms: None,
                         to_tag: None,
@@ -3542,6 +3614,7 @@ mod tests {
                 &Response {
                     id: 1,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some("v=0\r\nc=IN IP4 203.0.113.1\r\n".into()),
                         duration_ms: None,
                         to_tag: None,
@@ -3590,6 +3663,7 @@ mod tests {
                 &Response {
                     id: 1,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some("v=0\r\n".into()),
                         duration_ms: None,
                         to_tag: None,
@@ -3635,6 +3709,7 @@ mod tests {
                 &Response {
                     id: request.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: None,
                         duration_ms: None,
                         to_tag: None,
@@ -3850,6 +3925,7 @@ mod tests {
                 &Response {
                     id: HANDSHAKE_REQUEST_ID,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: None,
                         duration_ms: None,
                         to_tag: None,
@@ -3897,6 +3973,7 @@ mod tests {
                 &Response {
                     id: second.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some(format!("id={}", second.id)),
                         duration_ms: None,
                         to_tag: None,
@@ -3914,6 +3991,7 @@ mod tests {
                 &Response {
                     id: first.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some(format!("id={}", first.id)),
                         duration_ms: None,
                         to_tag: None,
@@ -4048,6 +4126,7 @@ mod tests {
                 &Response {
                     id: request.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: None,
                         duration_ms: None,
                         to_tag: None,
@@ -4074,6 +4153,7 @@ mod tests {
                 &Response {
                     id: request.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: None,
                         duration_ms: None,
                         to_tag: None,
@@ -4122,6 +4202,7 @@ mod tests {
                 &Response {
                     id: request.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: Some("v=0\r\nm=audio 40000 RTP/AVP 8 101\r\n".into()),
                         duration_ms: None,
                         to_tag: None,
@@ -4206,6 +4287,7 @@ mod tests {
                 &Response {
                     id: request.id,
                     result: CmdResult::Ok {
+                        stream_id: None,
                         sdp: None,
                         duration_ms: None,
                         to_tag: None,

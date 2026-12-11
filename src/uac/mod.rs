@@ -1031,6 +1031,7 @@ mod tests {
             ws: ws_tx,
             wss: wss_tx,
             sctp: Some(sctp_tx),
+            app: None,
         });
 
         let sender = UacSender::new(
@@ -1434,6 +1435,7 @@ mod tests {
             ws: ws_tx,
             wss: wss_tx,
             sctp: Some(sctp_tx),
+            app: None,
         });
 
         let sender = UacSender::new(
@@ -1484,6 +1486,7 @@ mod tests {
             ws: other_tx.clone(),
             wss: other_tx.clone(),
             sctp: Some(other_tx),
+            app: None,
         });
         let trunk_name =
             || Some(crate::transport::AdvertisedAddress::parse("sbc.example.test:5068").unwrap());
@@ -1626,6 +1629,7 @@ mod tests {
             ws: other_tx.clone(),
             wss: other_tx.clone(),
             sctp: Some(other_tx),
+            app: None,
         });
         let wildcard: SocketAddr = "0.0.0.0:5060".parse().unwrap();
         let sender = UacSender::new(
@@ -1675,6 +1679,7 @@ mod tests {
             ws: ws_tx,
             wss: wss_tx,
             sctp: Some(sctp_tx),
+            app: None,
         });
 
         let sender = UacSender::new(
@@ -1952,6 +1957,7 @@ mod tests {
             ws: ws_tx,
             wss: wss_tx,
             sctp: Some(sctp_tx),
+            app: None,
         });
         let mut listen_addrs = HashMap::new();
         listen_addrs.insert(Transport::Udp, "0.0.0.0:5060".parse().unwrap());
@@ -2015,6 +2021,7 @@ mod tests {
             ws: stream_tx.clone(),
             wss: stream_tx.clone(),
             sctp: Some(stream_tx),
+            app: None,
         });
         let bound: SocketAddr = "192.0.2.1:15060".parse().unwrap();
         let sender = UacSender::new(

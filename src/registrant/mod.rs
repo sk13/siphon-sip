@@ -16,10 +16,14 @@
 
 pub mod address;
 pub mod aka;
+mod inbound_credentials;
+pub use inbound_credentials::credentials_for_inbound;
 mod contact;
+pub mod destination;
 #[cfg(test)]
 pub(crate) use contact::contact_token_for_tests;
 use contact::default_contact_uri;
+pub use contact::parse_contact_user;
 mod egress;
 #[cfg(test)]
 pub(crate) use egress::{established_ue, rotate_sa_set, rotate_sa_set_against};
@@ -28,6 +32,8 @@ mod hold;
 pub mod ipsec_offer;
 mod lifecycle;
 pub mod messages;
+#[cfg(test)]
+mod outbound_proxy_tests;
 pub mod pacing;
 pub mod persist;
 pub mod protected;
@@ -588,6 +594,21 @@ pub struct RegistrantEntry {
     pub require_local_addr: bool,
     /// This entry's refresh window; `None` takes the manager's.
     pub refresh_window: Option<RefreshWindow>,
+
+    /// The outbound proxy every request of this entry is sent to, with the
+    /// registrar left as the Request-URI. When set, `destination`,
+    /// `address_str` and `transport` already describe the proxy; this keeps
+    /// what they cannot, namely the name a TLS connection to it presents.
+    pub outbound_proxy: Option<crate::config::OutboundProxy>,
+    /// User part of the generated Contact in place of the auth username (a
+    /// trunk whose provider routes inbound calls by the Contact user). Ignored
+    /// when `contact_uri` is set; validated by `contact::parse_contact_user`.
+    pub contact_user: Option<String>,
+    /// Every address the registrar (or outbound proxy) name resolved to when it
+    /// was last looked up: the peers a call on this registration may come from
+    /// ([`credentials_for_inbound`]). The destination alone when it is a
+    /// literal.
+    pub peer_addresses: Vec<std::net::IpAddr>,
 }
 
 impl RegistrantEntry {
@@ -639,7 +660,35 @@ impl RegistrantEntry {
             local_addr: None,
             require_local_addr: false,
             refresh_window: None,
+            outbound_proxy: None,
+            contact_user: None,
+            peer_addresses: vec![destination.ip()],
         }
+    }
+
+    /// The user part of the Contact siphon generates for this entry: its
+    /// `contact_user`, else the auth username.
+    pub(crate) fn generated_contact_user(&self) -> &str {
+        self.contact_user
+            .as_deref()
+            .unwrap_or(&self.credentials.username)
+    }
+
+    /// Send this entry's requests to `proxy` ([`destination::RegistrarDestination`]
+    /// has already put the proxy's address and transport on the entry). Over
+    /// TLS the proxy's host, not the registrar's, is the name the connection
+    /// presents and verifies.
+    pub fn with_outbound_proxy(mut self, proxy: Option<crate::config::OutboundProxy>) -> Self {
+        self.outbound_proxy = proxy;
+        self
+    }
+
+    /// The name a TLS REGISTER of this entry presents, when it is not the
+    /// Request-URI's host: the proxy's.
+    pub fn tls_server_name(&self) -> Option<String> {
+        self.outbound_proxy
+            .as_ref()
+            .and_then(crate::config::OutboundProxy::tls_server_name)
     }
 
     /// Register from `local_addr` rather than the process's address (see
@@ -1331,6 +1380,7 @@ impl RegistrantManager {
             // attached threads, which must not wait on a lookup.
             if let Some((address_str, old)) = re_resolve {
                 if let Ok(addrs) = crate::script::waits::resolve_socket_addrs(&address_str) {
+                    self.refresh_peer_addresses(aor, &address_str, &addrs);
                     let new_addr = addrs
                         .iter()
                         .copied()
@@ -2423,6 +2473,7 @@ mod tests {
             ws: ws_tx,
             wss: wss_tx,
             sctp: Some(sctp_tx),
+            app: None,
         });
         (router, udp_rx)
     }

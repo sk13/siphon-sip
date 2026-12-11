@@ -21,6 +21,7 @@ use axum::Router;
 use serde::Serialize;
 use tracing::{info, warn};
 
+mod app_clients;
 mod auth_cache;
 mod config_reload;
 mod refresh;
@@ -184,6 +185,7 @@ pub(super) fn router(mut state: AdminState, cors: Option<&CorsConfig>, ui_enable
             "/admin/auth/cache/invalidate",
             post(auth_cache_invalidate_handler),
         )
+        .merge(app_clients::routes())
         .route("/admin/capture/{call_id}", get(capture_handler))
         .route("/admin/search", get(search_handler))
         .route("/admin/logs", get(logs_handler))
@@ -354,7 +356,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// `GET /metrics` — Prometheus text format scrape endpoint.
-async fn metrics_handler() -> impl IntoResponse {
+async fn metrics_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    refresh_live_gauges(&state).await;
     let body = crate::metrics::encode_metrics();
     (
         StatusCode::OK,
@@ -779,6 +782,35 @@ async fn stats_handler(State(state): State<AdminState>) -> impl IntoResponse {
     })
 }
 
+/// Gauges read at the moment they are asked for, by `/metrics` and
+/// `/admin/metrics.json` alike, so the two never disagree.
+///
+/// `siphon_registrations_active` is the registrar's own count, not a running
+/// sum: the paths that add and remove bindings (REGISTER, expiry, de-REGISTER,
+/// a shared-store merge, force-unregister) each nudged it, and on a live node
+/// their sum walked below zero. The store gauges are otherwise only published
+/// by the 30 s dispatcher sweep, far too coarse for a dashboard polling every
+/// 2 s; their inputs are O(1) `len()` reads.
+async fn refresh_live_gauges(state: &AdminState) {
+    crate::metrics::update_uptime();
+    let Some(metrics) = crate::metrics::try_metrics() else {
+        return;
+    };
+    state.registrar.publish_registration_count().await;
+    crate::dispatcher::publish_store_gauges(
+        metrics,
+        state
+            .draining
+            .as_ref()
+            .map(|drain| drain.transaction_count())
+            .unwrap_or(0),
+        crate::b2bua::actor::global_call_store()
+            .map(|store| store.count())
+            .unwrap_or(0),
+        metrics.proxy_dialog_sessions.get().max(0) as usize,
+    );
+}
+
 /// `GET /admin/metrics.json` — a curated JSON snapshot of the live gauges and
 /// counters for the embedded dashboard. Deliberately not the Prometheus text
 /// format: the browser polls this and diffs the cumulative counters over time
@@ -789,42 +821,21 @@ async fn metrics_json_handler(State(state): State<AdminState>) -> impl IntoRespo
     crate::metrics::update_memory_stats();
 
     let uptime = state.start_time.elapsed().as_secs();
-    let registrations = state.registrar.aor_count();
     let version = env!("CARGO_PKG_VERSION");
 
-    // The store gauges are otherwise only published by the 30 s dispatcher
-    // sweep, which is far too coarse for a dashboard polling every 2 s — a live
-    // transaction count that updates twice a minute reads as broken. Both
-    // inputs are O(1) `len()` reads. Also refreshes the Prometheus side, so a
-    // scrape landing between sweeps sees the same numbers the dashboard does.
-    crate::metrics::update_uptime();
-    if let Some(metrics) = crate::metrics::try_metrics() {
-        metrics
-            .registrations_active
-            .set(state.registrar.aor_count() as i64);
-        crate::dispatcher::publish_store_gauges(
-            metrics,
-            state
-                .draining
-                .as_ref()
-                .map(|drain| drain.transaction_count())
-                .unwrap_or(0),
-            crate::b2bua::actor::global_call_store()
-                .map(|store| store.count())
-                .unwrap_or(0),
-            metrics.proxy_dialog_sessions.get().max(0) as usize,
-        );
-    }
+    refresh_live_gauges(&state).await;
 
     let Some(metrics) = crate::metrics::try_metrics() else {
         return Json(serde_json::json!({
             "version": version,
             "instance_id": state.instance_id,
             "uptime_seconds": uptime,
-            "registrations_active": registrations,
+            "registrations_active": state.registrar.aor_count(),
             "metrics": "uninitialized",
         }));
     };
+    // The figure the gauge reports, so the JSON and `/metrics` agree.
+    let registrations = metrics.registrations_active.get().max(0) as usize;
 
     let connections = crate::metrics::gauge_vec_by_label(&metrics.connections_active, "transport");
 
@@ -1188,16 +1199,6 @@ async fn registration_delete_handler(
 
     state.registrar.remove_all(&aor);
 
-    // Re-read the count rather than decrementing by one. This gauge is set
-    // absolutely everywhere else (the registrar's own change hook), and the AoR
-    // just removed may have held any number of contacts, so a fixed `dec()` here
-    // walked the gauge away from the truth on every force-unregister.
-    if let Some(metrics) = crate::metrics::try_metrics() {
-        metrics
-            .registrations_active
-            .set(state.registrar.aor_count() as i64);
-    }
-
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -1304,6 +1305,10 @@ fn gateways_json(manager: &crate::gateway::DispatcherManager) -> serde_json::Val
                         .clone()
                         .unwrap_or_else(|| destination.address().to_string()),
                     "transport": destination.transport.to_string(),
+                    "proxy": destination
+                        .proxy
+                        .as_ref()
+                        .map(crate::config::OutboundProxy::to_uri),
                     "healthy": destination.is_healthy(),
                     "checks_missed": destination.consecutive_failures(),
                     "weight": destination.weight,
@@ -2035,6 +2040,36 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("siphon_"));
+    }
+
+    /// The Prometheus scrape reports the registrations the registrar holds,
+    /// as `/admin/metrics.json` does, not a running sum of increments and
+    /// decrements: removal paths that each subtract (expiry, de-REGISTER, a
+    /// shared-store merge, force-unregister) walked that sum below zero on a
+    /// live S-CSCF.
+    #[tokio::test]
+    async fn metrics_scrape_reports_the_registrations_held() {
+        let _guard = crate::metrics::REGISTRATIONS_GAUGE_TEST_LOCK.lock().await;
+        crate::metrics::init().unwrap();
+        let app = test_app();
+        crate::metrics::try_metrics()
+            .expect("metrics")
+            .registrations_active
+            .set(-38);
+
+        let response = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("siphon_registrations_active "))
+            .expect("the gauge");
+        assert_eq!(line, "siphon_registrations_active 0", "{line}");
     }
 
     #[tokio::test]
@@ -2934,6 +2969,40 @@ mod tests {
             .await
             .unwrap();
         assert!(body.windows(6).any(|window| window == b"SIPhon"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_serves_bundled_fonts_with_a_font_content_type() {
+        let app = router(test_state(), None, true);
+
+        for name in [
+            "SpaceGrotesk-Regular.ttf",
+            "SpaceGrotesk-Bold.ttf",
+            "JetBrainsMono-Medium.ttf",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/fonts/{name}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                content_type.starts_with("font/ttf"),
+                "{name}: {content_type}"
+            );
+        }
     }
 
     #[cfg(feature = "ui")]

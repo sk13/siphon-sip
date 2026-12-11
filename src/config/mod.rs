@@ -11,6 +11,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 mod admin;
+pub mod app_client;
 mod auth;
 mod b2bua;
 mod cdr;
@@ -24,6 +25,7 @@ mod lawful_intercept;
 mod listen;
 mod media;
 mod observability;
+mod outbound_proxy;
 mod registrant;
 mod registrar;
 mod script;
@@ -81,6 +83,7 @@ pub use observability::{
     HepConfig, HepTransport, LogConfig, LogFormat, LogLevel, MetricsConfig, PrometheusConfig,
     TracingConfig,
 };
+pub use outbound_proxy::OutboundProxy;
 pub use registrant::{
     RegistrantAkaConfig, RegistrantBackendType, RegistrantDatabaseConfig, RegistrantEntryConfig,
     RegistrantHttpConfig, RegistrantImsConfig, RegistrantIpsecConfig, RegistrantIpsecOffer,
@@ -233,6 +236,10 @@ pub struct Config {
 
     /// External remote-control plane (ARI/ESL-class). `None` = disabled.
     pub control: Option<ControlConfig>,
+
+    /// HTTPS listeners for WebRTC app clients (`crate::app_client`). Empty = none.
+    #[serde(default)]
+    pub app_clients: Vec<app_client::AppClientConfig>,
 
     /// Server and User-Agent header values injected into responses.
     pub server: Option<ServerIdentityConfig>,
@@ -546,6 +553,7 @@ impl Config {
         config.validate_header_policies()?;
         config.validate_lawful_intercept()?;
         config.validate_srs()?;
+        app_client::validate_app_clients(&config.app_clients).map_err(SiphonError::Config)?;
         config.validate_max_message_bytes()?;
         config.validate_control_tls()?;
         config.validate_admin_tls()?;
@@ -898,6 +906,11 @@ impl Config {
         if !lawful_intercept.enabled {
             return Ok(());
         }
+        if let Some(siprec) = &lawful_intercept.siprec {
+            siprec.target().map_err(|error| {
+                SiphonError::Config(format!("lawful_intercept.siprec: {error}"))
+            })?;
+        }
         if lawful_intercept.x2.is_some() {
             if let Some(identifier) = lawful_intercept.x2_network_function_id() {
                 crate::li::pdu::validate_network_function_id(identifier).map_err(|reason| {
@@ -935,25 +948,6 @@ impl Config {
              (X1 provisioning and X2 IRI delivery work on every backend).",
             backend.as_str(),
         )))
-    }
-
-    /// The `srs:` block against the media backend and the control apps it
-    /// leans on ([`SrsConfig::validate`]).
-    fn validate_srs(&self) -> Result<()> {
-        let Some(srs) = self.srs.as_ref() else {
-            return Ok(());
-        };
-        let backend = self
-            .media
-            .as_ref()
-            .map(MediaConfig::backend)
-            .unwrap_or_default();
-        let apps: Vec<&str> = self
-            .control
-            .as_ref()
-            .map(|control| control.apps.iter().map(|app| app.name.as_str()).collect())
-            .unwrap_or_default();
-        srs.validate(backend, &apps).map_err(SiphonError::Config)
     }
 
     /// Refuse a `backend:` selector nothing dispatches to.
@@ -1065,6 +1059,9 @@ impl Config {
             entry
                 .outbound_transport(&field)
                 .map_err(SiphonError::Config)?;
+            entry
+                .outbound_proxy(&format!("registrant.entries[{}].proxy", entry.aor))
+                .map_err(SiphonError::Config)?;
         }
         registrant
             .validate_ue_entries()
@@ -1099,6 +1096,12 @@ impl Config {
                 );
                 destination
                     .outbound_transport(&field)
+                    .map_err(SiphonError::Config)?;
+                destination
+                    .outbound_proxy(&format!(
+                        "gateway.groups[{}].destinations[{}].proxy",
+                        group.name, destination.uri
+                    ))
                     .map_err(SiphonError::Config)?;
             }
             group

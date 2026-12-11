@@ -10,6 +10,7 @@ use crate::config::{RegistrantEntryConfig, RegistrantYamlConfig};
 use crate::ipsec::{EncryptionAlgorithm, IntegrityAlgorithm};
 use crate::transport::Transport;
 
+use super::destination::RegistrarDestination;
 use super::register_extras::RegisterExtras;
 use super::{
     aka, AuthMode, ImsContactParams, RefreshWindow, RegistrantCredentials, RegistrantEntry, UeIpsec,
@@ -23,31 +24,26 @@ pub fn entry_from_config(
     entry_config: &RegistrantEntryConfig,
     registrant_config: &RegistrantYamlConfig,
 ) -> Result<RegistrantEntry, String> {
-    let registrar_host = entry_config
-        .registrar
-        .strip_prefix("sip:")
-        .or_else(|| entry_config.registrar.strip_prefix("sips:"))
-        .unwrap_or(&entry_config.registrar);
-
     // Refused at load by `Config::validate_registrant_transports`; refused here
     // too rather than defaulting to UDP, which is how an `sctp` or mis-cased
     // trunk registered on a transport nobody named.
-    let transport_type = entry_config.outbound_transport("registrant transport")?;
+    let entry_transport = entry_config.outbound_transport("registrant transport")?;
+    let proxy = entry_config.outbound_proxy("registrant proxy")?;
 
-    let default_port: u16 = if transport_type == Transport::Tls {
-        5061
-    } else {
-        5060
-    };
-    let address_str = if registrar_host.contains(':') {
-        registrar_host.to_string()
-    } else {
-        format!("{registrar_host}:{default_port}")
-    };
-    let destination = crate::gateway::resolve_address(&address_str)
-        .map_err(|error| format!("cannot resolve registrant host {registrar_host}: {error}"))?;
-
-    let is_hostname = address_str.parse::<std::net::SocketAddr>().is_err();
+    // With a proxy the registrar is only the Request-URI: it is never resolved.
+    let planned = RegistrarDestination::plan(&entry_config.registrar, entry_transport, proxy);
+    let transport_type = planned.transport;
+    let (destination, peer_addresses) = planned.resolve_all(&format!(
+        "registrant host {}",
+        entry_config
+            .registrar
+            .strip_prefix("sip:")
+            .or_else(|| entry_config.registrar.strip_prefix("sips:"))
+            .unwrap_or(&entry_config.registrar)
+    ))?;
+    let is_hostname = planned.is_hostname();
+    let address_str = planned.address_str;
+    let proxy = planned.proxy;
     let mut entry = RegistrantEntry::new(
         entry_config.aor.clone(),
         entry_config.registrar.clone(),
@@ -66,6 +62,13 @@ pub fn entry_from_config(
     if is_hostname {
         entry.address_str = Some(address_str);
     }
+    entry = entry.with_outbound_proxy(proxy);
+    entry.peer_addresses = peer_addresses;
+    entry.contact_user = super::parse_contact_user(
+        "registrant contact_user",
+        entry_config.contact_user.as_deref(),
+    )?;
+    warn_contact_wins(&entry);
 
     // IMS AKAv1-MD5 (3GPP TS 33.203): attach the USIM secrets so the 401 runs
     // through Milenage instead of password digest.
@@ -163,6 +166,18 @@ pub fn entry_from_config(
     Ok(entry)
 }
 
+/// `contact` and `contact_user` together: the whole `contact` is used as
+/// given and `contact_user` is ignored. Said once, when the entry is built.
+pub fn warn_contact_wins(entry: &RegistrantEntry) {
+    if let (Some(contact), Some(user)) = (&entry.contact_uri, &entry.contact_user) {
+        tracing::warn!(
+            aor = %entry.aor, %contact, contact_user = %user,
+            "registrant sets both contact and contact_user: contact is used as given, \
+             contact_user is ignored"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +204,30 @@ mod tests {
         "    local_addr: \"192.0.2.77\"\n",
         "    refresh_window: [0.4, 0.6]\n",
     );
+
+    const TRUNK_YAML: &str = concat!(
+        "entries:\n",
+        "  - aor: \"sip:+15550100100@carrier.example\"\n",
+        "    registrar: \"sip:198.51.100.10:5060\"\n",
+        "    user: \"account-7\"\n",
+        "    password: \"secret\"\n",
+    );
+
+    #[test]
+    fn a_yaml_contact_user_reaches_the_entry_and_a_bad_one_is_refused() {
+        let numbered =
+            registrant_config(&format!("{TRUNK_YAML}    contact_user: \"+15550100100\"\n"));
+        let entry = entry_from_config(&numbered.entries[0], &numbered).expect("valid");
+        assert_eq!(entry.generated_contact_user(), "+15550100100");
+
+        let plain = registrant_config(TRUNK_YAML);
+        let entry = entry_from_config(&plain.entries[0], &plain).expect("valid");
+        assert_eq!(entry.generated_contact_user(), "account-7");
+
+        let bad = registrant_config(&format!("{TRUNK_YAML}    contact_user: \"a@b\"\n"));
+        let error = entry_from_config(&bad.entries[0], &bad).expect_err("refused");
+        assert!(error.contains("contact_user"), "{error}");
+    }
 
     #[test]
     fn a_ue_entry_carries_its_address_window_and_ipsec() {

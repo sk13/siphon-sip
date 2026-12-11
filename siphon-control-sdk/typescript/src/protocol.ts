@@ -232,6 +232,7 @@ export const SipVerb = {
   Bridge: "bridge",
   Unbridge: "unbridge",
   ReplacePeer: "replace_peer",
+  AdoptPeer: "adopt_peer",
   Play: "play",
   Stop: "stop",
   Dtmf: "dtmf",
@@ -368,8 +369,34 @@ export interface HostedDialog {
    * named one is replaced. `null` when it is not a bridge.
    */
   bridged_with?: string | null;
+  /**
+   * The party that stays when the named dialog is replaced, on any hosted
+   * dialog and not only a bridged one: the other leg of the call, or the bridge
+   * peer's caller. `null` for a dialog nobody is connected to (a fork loser);
+   * absent from a server that predates it.
+   */
+  peer?: HostedPeer | null;
   /** On a `StasisStart` only: the `early-only` flag the INVITE's `Replaces` carried. */
   early_only?: boolean;
+}
+
+/**
+ * The party on the other end of a {@link HostedDialog}: a leg of the hosted
+ * call, or of the call it is bridged with. `adoptPeer` moves it onto another
+ * call.
+ */
+export interface HostedPeer {
+  /** Which leg of its call the party is. */
+  leg: "a" | "b";
+  /** The SIP `Call-ID` of its dialog. */
+  sip_call_id: string;
+  /** Its leg id, the one a `dial` branch (`DialBranch.leg_id`) names it by. */
+  leg_id: string;
+  /**
+   * The channel controlling it. `null` for a leg a connecting `dial` rang. Equal
+   * to {@link HostedDialog.bridged_with} when the call is bridged.
+   */
+  channel?: string | null;
 }
 
 /**
@@ -694,9 +721,22 @@ export interface PeerReplacedPayload {
   replaced_leg_released: boolean;
   /**
    * `"refer"` when a remote party asked for this (an inbound REFER siphon
-   * terminated), `"siphon"` when a script or a controller decided.
+   * terminated), `"siphon"` when a script or a controller decided, and
+   * `"adopt"` when `adoptPeer` moved a party over from another call
+   * (`replaced_leg_released` is `false` then: the referrer's dialog is parked
+   * until it BYEs it itself).
    */
   origin: string;
+  /** For `origin` `"adopt"`: the call the party came from, and its channel. */
+  from?: { call_actor_id: string; channel?: string | null } | null;
+  /**
+   * The WebSocket streams (`"bridge"`, `"tee"`, `"split"`, as `stream_start`
+   * names their modes) attached to the engine call siphon released with the
+   * replaced leg and asked the engine to delete. An end event follows for each
+   * one that had not already ended; none needs a `stream_stop`. Empty or absent
+   * when none was (absent from an older siphon).
+   */
+  streams_ended?: string[];
 }
 
 /**
@@ -715,7 +755,7 @@ export interface ReplaceFailedPayload {
   status: number;
   /** Whether the original call survives. */
   call_kept: boolean;
-  /** `"refer"` or `"siphon"`, as on {@link PeerReplacedPayload}. */
+  /** `"refer"`, `"siphon"` or `"adopt"`, as on {@link PeerReplacedPayload}. */
   origin: string;
 }
 
@@ -894,9 +934,11 @@ export interface WsSplitChannel {
   /** `offerer` or `answerer`. */
   party: string;
   /**
-   * The SIP Call-ID of that party's dialog, which is the id of its channel on
-   * this rail. `null` when siphon holds no dialog for it: the answerer of a
-   * call that is not a bridged pair.
+   * The SIP Call-ID of that party's dialog: the id of its channel on this rail
+   * when it has one (a leg a `dial` placed has none). Named for a bridged pair
+   * and for a dialled call once a branch answered, also after a transfer,
+   * `replace_peer` or `adopt_peer`. `null` only when siphon holds no second
+   * dialog for the call.
    */
   sip_call_id: string | null;
 }

@@ -195,8 +195,8 @@ pub struct DispatcherState {
     pub registrant_manager: Option<Arc<crate::registrant::RegistrantManager>>,
     /// SIPREC recording manager (SRC role — sends recordings to external SRS).
     pub recording_manager: Arc<crate::siprec::RecordingManager>,
-    /// SRS URI from lawful_intercept.siprec config (used when li.record() is called).
-    pub li_siprec_srs_uri: Option<String>,
+    /// The SRS of lawful_intercept.siprec (used when li.record() is called).
+    pub li_siprec_target: Option<crate::siprec::SrsTarget>,
     /// RTPEngine profile name for SIPREC SRC subscribe commands.
     pub li_siprec_rtpengine_profile: Option<String>,
     /// SRS — Session Recording Server manager (receives SIPREC INVITEs from external SRCs).
@@ -419,11 +419,23 @@ pub struct DispatcherState {
     /// a second time — see [`AnsweredReferStore`]. Empty except for that long
     /// after a REFER.
     pub answered_refers: Arc<AnsweredReferStore>,
+    /// The 200 each B2BUA BYE was answered with over UDP, kept for Timer J so a
+    /// resend is answered again instead of 481 once the call is gone (RFC 3261
+    /// §17.2.2) — see [`AnsweredByeStore`]. Empty except for that long after a
+    /// hangup.
+    pub answered_byes: Arc<AnsweredByeStore>,
     /// REFER subscriptions on *controlled* B2BUA calls whose transfer the owning
     /// control app carries out itself (`accept_refer` in mode `controller`),
     /// open until it reports with `complete_refer` — see
     /// [`ControllerReferStore`]. Empty except between those two verbs.
     pub controller_refers: Arc<ControllerReferStore>,
+    /// Transfer referrers whose dialog `adopt_peer` took off its call and that
+    /// have not ended it yet, see [`ReleasedReferrerStore`]. Empty except
+    /// between that verb and the referrer's own BYE.
+    pub released_referrers: Arc<ReleasedReferrerStore>,
+    /// `adopt_peer` adoptions waiting on their colleague's answer, see
+    /// [`PeerAdoptionStore`]. Empty except for the moment one is in flight.
+    pub peer_adoptions: Arc<PeerAdoptionStore>,
     /// `BYE`s owed to a transfer referrer, held until the terminating `NOTIFY`
     /// sharing their dialog has been answered — see [`DeferredReferrerByeStore`].
     /// Empty except while a siphon-terminated transfer is completing.

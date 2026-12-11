@@ -49,6 +49,8 @@ pub struct BridgeLegSnapshot {
     pub call_state: CallState,
     /// Whether the leg is already half of a bridge.
     pub already_bridged: bool,
+    /// A colleague is being moved onto or off the call (`adopt_peer`).
+    pub adopting: bool,
     /// Whether siphon placed this call (it then never sees an inbound ACK).
     pub originated: bool,
     /// Whether the initial INVITE's ACK has arrived (RFC 3261 §14.1).
@@ -56,6 +58,9 @@ pub struct BridgeLegSnapshot {
     /// The endpoint's own current media description — what the engine is told
     /// the offerer looks like, and what a raw crossing hands the other leg.
     pub last_sdp: Vec<u8>,
+    /// What the endpoint has agreed, by its own payload-type numbers
+    /// (RFC 3264 §8.3.2): what the engine's SDP to it must keep.
+    pub agreed_formats: Vec<siphon_rtp_proto::AgreedFormat>,
     /// Where the endpoint's signalling comes from — the address a profile's
     /// `received_from` pins this party's media ingress to.
     pub source_ip: std::net::IpAddr,
@@ -89,9 +94,11 @@ pub fn bridge_leg_snapshot(
         .ok_or_else(unknown)?;
     let call_state = call.state.clone();
     let already_bridged = call.bridge.is_some();
+    let adopting = call.peer_adoption.is_some();
     let originated = call.originated;
     let initial_acked = call.a_leg.initial_acked;
     let last_sdp = call.a_leg.last_sdp.clone().unwrap_or_default();
+    let agreed_formats = call.a_leg.agreed_formats();
     let source_ip = call.a_leg.transport.remote_addr.ip();
     drop(call);
 
@@ -140,9 +147,11 @@ pub fn bridge_leg_snapshot(
         sip_call_id: sip_call_id.to_string(),
         call_state,
         already_bridged,
+        adopting,
         originated,
         initial_acked,
         last_sdp,
+        agreed_formats,
         source_ip,
         media,
     })
@@ -198,7 +207,9 @@ pub fn bridge_leg_validate(
     // offer/answer is still in flight. A leg siphon *placed* never sees an
     // inbound ACK (siphon sends it), so `initial_acked` only means anything on
     // a leg that answered an INVITE we received.
-    if !leg.originated && !leg.initial_acked {
+    // A colleague being moved onto the call re-points its media: a bridge now
+    // would cross that, as an outstanding re-INVITE would.
+    if leg.adopting || (!leg.originated && !leg.initial_acked) {
         return Err(BridgeError::Glare {
             id: leg.sip_call_id.clone(),
         });
@@ -265,6 +276,7 @@ pub async fn bridge_run_media_step(
             received_from,
             ingress,
             sip_call_id,
+            receiver_formats,
         }
         | MediaStep::Reoffer {
             media_call_id,
@@ -274,6 +286,7 @@ pub async fn bridge_run_media_step(
             received_from,
             ingress,
             sip_call_id,
+            receiver_formats,
         } => {
             // A profile the registry no longer carries is a deployment this
             // build cannot serve, not a transport hiccup — refuse before the
@@ -295,6 +308,9 @@ pub async fn bridge_run_media_step(
                 flags.stamp_received_from(*source);
             }
             flags.stamp_sip_call_id(sip_call_id);
+            // The engine's SDP goes to the peer, which keeps the numbers it
+            // already agreed (RFC 3264 §8.3.2).
+            flags.stamp_receiver_formats(receiver_formats.clone(), media_call_id);
             // `offer` on the fresh call-id the plan minted; `reoffer` on the
             // live relaying one. The plan decides which — never both, and never
             // an `offer` over something live.
@@ -315,6 +331,18 @@ pub async fn bridge_run_media_step(
     match outcome {
         Ok(sdp) => Ok(sdp),
         Err(error) => {
+            if let Some(cause) = error.payload_type_map_refusal() {
+                let sip_call_id = match step {
+                    MediaStep::Offer { sip_call_id, .. }
+                    | MediaStep::Reoffer { sip_call_id, .. } => sip_call_id.as_str(),
+                    _ => "",
+                };
+                error!(
+                    call_id = %sip_call_id,
+                    %cause,
+                    "B2BUA bridge: the media engine cannot keep the other party's payload-type numbers, bridge refused"
+                );
+            }
             let unsupported = matches!(
                 error,
                 crate::rtpengine::error::RtpEngineError::Unsupported { .. }
@@ -481,6 +509,7 @@ pub(crate) async fn bridge_calls_with_state(
             pair_profile,
             source: Some(anchor.source_ip),
             sip_call_id: &anchor.sip_call_id,
+            receiver_formats: &peer.agreed_formats,
         },
         &fresh_media_call_id,
     );
@@ -940,6 +969,11 @@ pub fn handle_bridge_reinvite_response(
     if status_code < 200 {
         return;
     }
+    // A trunk that challenges every INVITE challenges this one too: answer it
+    // and keep the step pending on the retry.
+    if retry_challenged_in_dialog_request(call_id, branch, message, status_code, snapshot, state) {
+        return;
+    }
     let success = (200..300).contains(&status_code);
     settle_owned_leg_response(
         call_id,
@@ -1024,8 +1058,13 @@ pub fn bridge_advance_to_anchor(
     ) {
         (Some(media_call_id), Some(from_tag), Some(backend)) => {
             let sip_call_id = response.headers.call_id().cloned().unwrap_or_default();
-            let flags = match bridge_peer_answer_flags(&context, peer_call_id, &sip_call_id, state)
-            {
+            let flags = match bridge_peer_answer_flags(
+                &context,
+                &anchor_call_id,
+                peer_call_id,
+                &sip_call_id,
+                state,
+            ) {
                 Ok(flags) => flags,
                 Err(code) => {
                     bridge_fail(peer_call_id, "offering_peer", code, state);
@@ -1042,6 +1081,13 @@ pub fn bridge_advance_to_anchor(
             match answered {
                 Ok(sdp) => sdp,
                 Err(error) => {
+                    if let Some(cause) = error.payload_type_map_refusal() {
+                        error!(
+                            call_id = %anchor_call_id,
+                            %cause,
+                            "B2BUA bridge: the media engine cannot keep the anchor's payload-type numbers, bridge failed"
+                        );
+                    }
                     warn!(%anchor_call_id, %error, "B2BUA bridge: the engine refused the peer's answer");
                     bridge_fail(peer_call_id, "offering_peer", 488, state);
                     return;
@@ -1062,6 +1108,7 @@ pub fn bridge_advance_to_anchor(
 /// the status the bridge fails with when the profile is gone.
 pub(super) fn bridge_peer_answer_flags(
     context: &crate::b2bua::bridge::BridgeContext,
+    anchor_call_id: &str,
     peer_call_id: &str,
     peer_sip_call_id: &str,
     state: &DispatcherState,
@@ -1097,6 +1144,15 @@ pub(super) fn bridge_peer_answer_flags(
     // The peer's own dialog: this is the peer's answer, on the pair's engine
     // call-id.
     flags.stamp_sip_call_id(peer_sip_call_id);
+    // The SDP this answer yields goes to the anchor, which keeps the numbers it
+    // already agreed (RFC 3264 §8.3.2).
+    if let Some(agreed) = state
+        .call_actors
+        .get_call(anchor_call_id)
+        .map(|call| call.a_leg.agreed_formats())
+    {
+        flags.stamp_receiver_formats(agreed, anchor_call_id);
+    }
     Ok(flags)
 }
 

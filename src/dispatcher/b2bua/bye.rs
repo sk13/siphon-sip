@@ -18,6 +18,10 @@ pub fn handle_b2bua_bye(inbound: InboundMessage, message: SipMessage, state: &Di
             if answer_caller_bye_for_held_dialog(&inbound, &message, &sip_call_id, state) {
                 return;
             }
+            // A transfer's referrer, released from its call, ending its dialog.
+            if answer_released_referrer_bye(&inbound, &message, &sip_call_id, state) {
+                return;
+            }
             // Lost a race with a concurrent teardown — the dispatch gate saw
             // this call, and it is gone by now. Same answer as the no-dialog-leg
             // arm below: 481, never a silent drop (RFC 3261 §15.1.2).
@@ -56,6 +60,11 @@ pub fn handle_b2bua_bye(inbound: InboundMessage, message: SipMessage, state: &Di
         Some(crate::b2bua::actor::LegSide::A) => true,
         Some(crate::b2bua::actor::LegSide::B) => false,
         None => {
+            // The Call-ID is still the call's but the dialog is not: a referrer
+            // `adopt_peer` has just parked, ending its own dialog.
+            if answer_released_referrer_bye(&inbound, &message, &sip_call_id, state) {
+                return;
+            }
             warn!(sip_call_id = %sip_call_id, "B2BUA BYE: Call-ID matches no dialog leg — 481");
             let response = build_response(
                 &message,
@@ -109,14 +118,7 @@ pub fn handle_b2bua_bye(inbound: InboundMessage, message: SipMessage, state: &Di
             state.identity.load().server.as_deref(),
             &[],
         );
-        send_message_from(
-            bye_response,
-            inbound.transport,
-            inbound.remote_addr,
-            inbound.connection_id,
-            Some(inbound.local_addr),
-            state,
-        );
+        answer_bye(bye_response, &message, &inbound, state);
         info!(
             call_id = %call_id,
             referrer_on_a_leg = from_a_leg,
@@ -137,14 +139,7 @@ pub fn handle_b2bua_bye(inbound: InboundMessage, message: SipMessage, state: &Di
             state.identity.load().server.as_deref(),
             &[],
         );
-        send_message_from(
-            bye_response,
-            inbound.transport,
-            inbound.remote_addr,
-            inbound.connection_id,
-            Some(inbound.local_addr),
-            state,
-        );
+        answer_bye(bye_response, &message, &inbound, state);
         debug!(call_id = %call_id, "B2BUA BYE: the call is already being torn down — answered");
         return;
     }
@@ -295,14 +290,7 @@ pub fn handle_b2bua_bye(inbound: InboundMessage, message: SipMessage, state: &Di
         state.identity.load().server.as_deref(),
         &[],
     );
-    send_message_from(
-        bye_response,
-        inbound.transport,
-        inbound.remote_addr,
-        inbound.connection_id,
-        Some(inbound.local_addr),
-        state,
-    );
+    answer_bye(bye_response, &message, &inbound, state);
 
     // A fresh BYE for the other leg, built from its own dialog state — a B2BUA
     // MUST NOT forward the BYE it received: Call-ID and tags, From host (topology

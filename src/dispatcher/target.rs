@@ -104,6 +104,29 @@ pub(super) fn resolve_candidates_inner(
         // Extract transport hint from URI params (e.g. ;transport=tcp)
         let transport_hint = uri.get_param("transport").map(|s| s.to_string());
 
+        // A gateway destination with an outbound proxy: the next hop is the
+        // proxy, whatever the URI's host is (it may have no DNS record, and is
+        // never looked up). A script-supplied `;transport=` does not apply:
+        // the destination's own transport is appended to its URI by the
+        // gateway resolver, and the hop is the proxy's.
+        if let Some(gateway) = gateway {
+            let host_port = crate::gateway::extract_address_from_uri(uri_string);
+            let routes = gateway.proxy_routes_for(&host_port);
+            if !routes.is_empty() {
+                // One per edge host, healthy first: the caller's candidate
+                // failover walks them.
+                return routes
+                    .into_iter()
+                    .map(|route| RelayTarget {
+                        address: route.address,
+                        transport: Some(route.transport),
+                        server_name: Some(route.server_name),
+                        verify_server: route.verify_server,
+                    })
+                    .collect();
+            }
+        }
+
         // Gateway hot-path shortcut: if this next hop is a gateway hostname
         // destination, reuse the address the prober already resolved instead of
         // a blocking resolver.resolve on every call. Keyed on the same
@@ -366,7 +389,10 @@ impl std::fmt::Display for LegDestinationError {
 /// 3. A flow left standing is where the INVITE goes, over the connection the
 ///    phone registered on (RFC 5626 §5.3, and the only way to reach a WebSocket
 ///    phone, RFC 7118 §5).
-/// 4. Otherwise the routing URI ([`b_leg_routing_uri`]) is resolved (RFC 3263).
+/// 4. A routing URI in an app-client listener's domain goes to that listener's
+///    front door ([`crate::app_client::front_door`]): an app user is reached
+///    through its listener, never through DNS or the registrar.
+/// 5. Otherwise the routing URI ([`b_leg_routing_uri`]) is resolved (RFC 3263).
 ///
 /// The Request-URI is not decided here: it stays `target_uri` in every case, so
 /// the called party's shape survives on the wire.
@@ -388,6 +414,7 @@ pub(super) fn resolve_leg_destination<'a>(
     let routing_uri =
         b_leg_routing_uri(next_hop, route_next_hop.as_deref(), target_uri).to_string();
 
+    let flow = flow.or_else(|| crate::app_client::front_door::flow_for_uri(&routing_uri));
     if let Some(flow) = flow {
         let transport = match flow.transport.as_str() {
             "udp" => Transport::Udp,
@@ -395,6 +422,7 @@ pub(super) fn resolve_leg_destination<'a>(
             "tls" => Transport::Tls,
             "ws" => Transport::WebSocket,
             "wss" => Transport::WebSocketSecure,
+            "app" => Transport::App,
             other => return Err(LegDestinationError::UnknownFlowTransport(other.to_string())),
         };
         return Ok(LegDestination {
@@ -730,7 +758,15 @@ fn send_to_target_marked(
     relayed: bool,
     state: &DispatcherState,
 ) -> SendOutcome {
-    let transport = target.transport.unwrap_or(fallback_transport);
+    let transport = match (target.transport, fallback_transport) {
+        (Some(transport), _) => transport,
+        // A request that came in from an app session and goes on to a target
+        // that names no transport goes to a SIP peer, which speaks UDP unless
+        // told otherwise (RFC 3263 §4.1); the app transport has no address to
+        // send to.
+        (None, Transport::App) => Transport::Udp,
+        (None, inbound) => inbound,
+    };
     let destination = target.address;
     // A script `send_socket=` egress pin translated to a bind address:
     // - UDP pins the exact `(ip, port)` listener socket (`source_local_addr`).
@@ -867,8 +903,16 @@ fn send_to_target_marked(
             // verifying, and reusing it would skip the check this destination
             // asked for. The pool keys verified connections by the name they
             // verified, so it finds a reusable one itself.
+            //
+            // Only with a TLS listener: its outbound distributor is what reads
+            // the channel a reused connection is written through, and falls
+            // back to the pool for a connection the pool owns. A node with no
+            // TLS listener has no reader, so a message put there never reached
+            // the wire (the ACK and BYE after an INVITE the pool carried); the
+            // pool below reuses its own connection to the destination instead.
             let verify = state.connection_pool.verifies(target.verify_server);
-            let connection_id = if verify {
+            let tls_listener = state.listen_addrs.contains_key(&Transport::Tls);
+            let connection_id = if verify || !tls_listener {
                 None
             } else {
                 state.stream_connections.reuse(destination, Transport::Tls)
@@ -898,7 +942,8 @@ fn send_to_target_marked(
                 }
                 SendOutcome::sent(connection_id)
             } else {
-                // No inbound connection to reuse — create outbound TLS via pool
+                // No inbound connection to reuse (or no listener to write it
+                // through): the pool reuses its own connection or opens one.
                 let pool = Arc::clone(&state.connection_pool);
                 let data_clone = data;
                 let server_name = target.server_name.clone();
@@ -978,6 +1023,42 @@ fn send_to_target_marked(
                     SendOutcome::failed()
                 }
             }
+        }
+        Transport::App => {
+            // A listener's front door keeps its address for the life of the
+            // listener, so a send that kept only a leg's address (the ACK for a
+            // 2xx, a CANCEL) still reaches it over its connection.
+            if let Some(door) = crate::app_client::front_door::flow_for_address(destination) {
+                let connection_id = ConnectionId(door.connection_id);
+                let outbound_message = OutboundMessage {
+                    relayed,
+                    followups: None,
+                    connection_id,
+                    transport,
+                    destination,
+                    data,
+                    source_local_addr: Some(door.local_addr),
+                    server_name: None,
+                    verify_server: None,
+                };
+                return match state.outbound.send(outbound_message) {
+                    Ok(()) => SendOutcome::sent(connection_id),
+                    Err(error) => {
+                        error!(%destination, "app front door send failed: {error}");
+                        SendOutcome::failed()
+                    }
+                };
+            }
+            // An app session is reached only over its own flow (its session's
+            // connection), never by address: it has no address a send could
+            // resolve to. Falling through to the arm below would hand it to the
+            // UDP socket and put an in-process message on the wire.
+            error!(
+                destination = %destination,
+                "refusing an address-routed send over the app transport: an app \
+                 session is reached only through its flow"
+            );
+            SendOutcome::failed()
         }
         _ => {
             // UDP and other transports: use the existing outbound channel.

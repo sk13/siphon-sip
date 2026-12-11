@@ -220,6 +220,15 @@ pub struct RegistrantEntryConfig {
     /// Registrar URI (e.g. "sip:registrar.carrier.com:5060"). For IMS this is
     /// the P-CSCF.
     pub registrar: String,
+    /// Optional outbound proxy: a SIP URI
+    /// (`sip:host[:port][;transport=udp|tcp|tls]`, `sips:` is TLS) every
+    /// request of this entry is sent to, instead of the registrar's host. The
+    /// Request-URI stays `registrar` and To/From stay `aor`, and the registrar
+    /// is never resolved, so it may be a domain with no DNS record. The URI's
+    /// transport wins over `transport`; with none in the URI, `transport`
+    /// applies. Unset: requests go to `registrar`.
+    #[serde(default)]
+    pub proxy: Option<String>,
     /// Authentication username. For IMS AKA this is the IMPI.
     pub user: String,
     /// Authentication password (digest only; unused for AKA).
@@ -232,6 +241,11 @@ pub struct RegistrantEntryConfig {
     pub interval: Option<u32>,
     /// Contact URI override (auto-generated if omitted).
     pub contact: Option<String>,
+    /// User part of the generated Contact (e.g. the trunk's number), in place
+    /// of `user`, for a provider that routes inbound calls by the Contact
+    /// user. Address, transport and node token stay generated. Ignored when
+    /// `contact` is set.
+    pub contact_user: Option<String>,
     /// Transport: "udp" (default), "tcp", "tls".
     #[serde(default = "default_registrant_transport")]
     pub transport: String,
@@ -469,6 +483,16 @@ impl RegistrantYamlConfig {
 }
 
 impl RegistrantEntryConfig {
+    /// The outbound proxy of this entry, `None` when it has none (unset or
+    /// empty), or the refusal to report under `field`.
+    pub fn outbound_proxy(
+        &self,
+        field: &str,
+    ) -> std::result::Result<Option<crate::config::OutboundProxy>, String> {
+        let fallback = self.outbound_transport(field)?;
+        crate::config::OutboundProxy::parse_optional(field, self.proxy.as_deref(), fallback)
+    }
+
     /// The transport this trunk's REGISTER will leave over, or the refusal to
     /// report under `field`.
     ///

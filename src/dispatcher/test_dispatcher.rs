@@ -45,6 +45,22 @@ pub(super) fn test_dispatcher_with_uac_mtu(
     source: &str,
     mtu: Option<u16>,
 ) -> (TestDispatcher, flume::Receiver<OutboundMessage>) {
+    build(source, mtu, None)
+}
+
+/// [`test_dispatcher`] whose router has the in-process app lane, with its
+/// receiving end: what siphon sends an app-client session.
+pub(super) fn test_dispatcher_with_app_lane() -> (TestDispatcher, flume::Receiver<OutboundMessage>)
+{
+    let (app, lane) = flume::unbounded();
+    (build("", None, Some(app)).0, lane)
+}
+
+fn build(
+    source: &str,
+    mtu: Option<u16>,
+    app: Option<flume::Sender<OutboundMessage>>,
+) -> (TestDispatcher, flume::Receiver<OutboundMessage>) {
     // The connection pool's TLS client config needs a process-wide provider.
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 
@@ -61,6 +77,7 @@ pub(super) fn test_dispatcher_with_uac_mtu(
         ws: stream_sender.clone(),
         wss: stream_sender.clone(),
         sctp: Some(stream_sender),
+        app,
     });
     let timer_config = TimerConfig::default();
     let connection_pool = Arc::new(ConnectionPool::new(
@@ -136,7 +153,7 @@ pub(super) fn test_dispatcher_with_uac_mtu(
         gateway: None,
         registrant_manager: None,
         recording_manager: Arc::new(crate::siprec::RecordingManager::new("siphon", "test")),
-        li_siprec_srs_uri: None,
+        li_siprec_target: None,
         li_siprec_rtpengine_profile: None,
         srs_manager: None,
         ipsec_manager: None,
@@ -171,7 +188,10 @@ pub(super) fn test_dispatcher_with_uac_mtu(
         cdr_sessions: Arc::new(DashMap::new()),
         pending_inbound_refer: Arc::new(PendingInboundReferStore::default()),
         answered_refers: Arc::new(AnsweredReferStore::default()),
+        answered_byes: Arc::new(AnsweredByeStore::default()),
         controller_refers: Arc::new(ControllerReferStore::default()),
+        released_referrers: Arc::new(ReleasedReferrerStore::default()),
+        peer_adoptions: Arc::new(PeerAdoptionStore::default()),
         deferred_referrer_bye: Arc::new(DeferredReferrerByeStore::default()),
         parse_error_log: Arc::new(ParseErrorLimiter::default()),
         li_manager: None,
